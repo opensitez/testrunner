@@ -147,7 +147,7 @@ pub fn run_foreign(
     execute(cmd, mode, timeout_secs, slow, want_exit, start)
 }
 
-fn execute(
+pub(crate) fn execute(
     mut cmd: Command,
     mode: Mode,
     timeout_secs: u64,

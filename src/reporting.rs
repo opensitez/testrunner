@@ -128,7 +128,7 @@ impl<'a> State<'a> {
                 if !self.config.progress {
                     println!("{}", report::cargo_verdict_line(&execution, true));
                 }
-                if self.config.verbose && execution.result != model::TestResult::Pass {
+                if self.config.verbose && !matches!(execution.result, model::TestResult::Pass | model::TestResult::Skip) {
                     self.config.table.suspend(|| {
                         println!("FAIL {}", execution.slug());
                         println!("     {}", execution.message);

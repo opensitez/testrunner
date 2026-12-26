@@ -81,12 +81,12 @@ pub fn print_console(report: &TestReport) {
     let mut weak: Vec<_> = report
         .by_category
         .iter()
-        .filter(|(_, s)| s.passed < s.total)
+        .filter(|(_, s)| s.failed + s.errors > 0)
         .collect();
     if !weak.is_empty() {
         weak.sort_by(|a, b| {
-            (b.1.total - b.1.passed)
-                .cmp(&(a.1.total - a.1.passed))
+            (b.1.failed + b.1.errors)
+                .cmp(&(a.1.failed + a.1.errors))
                 .then(a.0.cmp(b.0))
         });
         println!("WEAKEST CATEGORIES (by failing count)");
@@ -124,16 +124,16 @@ pub fn print_summary_table(report: &TestReport, rows: &[crate::suites::Summary])
     println!("\n=== summary ===");
     let width = rows.iter().map(|row| row.label.len()).max().unwrap_or(8).max(8);
     println!(
-        "  {:<width$} {:>7} {:>7} {:>7} {:>5} {:>7} {:>9} {:>10}",
-        "suite", "%ok", "ok", "fail", "t/o", "total", "time", "rate"
+        "  {:<width$} {:>7} {:>7} {:>7} {:>5} {:>5} {:>7} {:>9} {:>10}",
+        "suite", "%ok", "ok", "fail", "t/o", "skip", "total", "time", "rate"
     );
 
     for row in rows {
-        let total = row.passed + row.failed;
+        let total = row.passed + row.failed + row.skipped;
         let pass_rate = if total > 0 { 100.0 * row.passed as f64 / total as f64 } else { 0.0 };
         println!(
-            "  {:<width$} {:>7.2} {:>7} {:>7} {:>5} {:>7} {:>8.2}s {:>10}",
-            row.label, pass_rate, row.passed, row.failed, row.timeouts, total, row.seconds, format!("{:.0}/s", row.rate),
+            "  {:<width$} {:>7.2} {:>7} {:>7} {:>5} {:>5} {:>7} {:>8.2}s {:>10}",
+            row.label, pass_rate, row.passed, row.failed, row.timeouts, row.skipped, total, row.seconds, format!("{:.0}/s", row.rate),
         );
     }
 
@@ -149,9 +149,10 @@ pub fn print_summary_table(report: &TestReport, rows: &[crate::suites::Summary])
         String::new()
     };
     println!(
-        " total: {} ok / {} fail{tos_str} ({fail_pct:.1}% fail)   {} suite(s)",
+        " total: {} ok / {} fail{tos_str} ({fail_pct:.1}% fail) / {} skip   {} suite(s)",
         report.passed,
         report.failed + report.errors,
+        report.skipped,
         rows.len(),
     );
 }
@@ -255,30 +256,22 @@ pub fn compare(prev: &TestReport, curr: &TestReport) -> Diff {
     // Only tests present in BOTH runs can have moved. Without this, running the
     // whole corpus after running one module reports every other test as a
     // regression — "absent last time" is not "was passing last time".
-    let prev_seen: std::collections::HashSet<String> =
-        prev.executions.iter().map(|e| e.slug()).collect();
-    let curr_seen: std::collections::HashSet<String> =
-        curr.executions.iter().map(|e| e.slug()).collect();
-
-    let before: std::collections::HashSet<String> = prev.failing_slugs().into_iter().collect();
-    let after: std::collections::HashSet<String> = curr.failing_slugs().into_iter().collect();
-
-    let mut regressions: Vec<String> = after
-        .iter()
-        .filter(|s| prev_seen.contains(*s) && !before.contains(*s))
-        .cloned()
-        .collect();
-    let mut fixes: Vec<String> = before
-        .iter()
-        .filter(|s| curr_seen.contains(*s) && !after.contains(*s))
-        .cloned()
-        .collect();
-    regressions.sort();
-    fixes.sort();
+    let outcomes = |report: &TestReport| {
+        report.executions.iter()
+            .map(|e| (e.slug(), e.result))
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let before = outcomes(prev);
+    let after = outcomes(curr);
+    // Skips count as shared cases but never as evidence of passing.
+    let mut regressions = curr.failing_slugs();
+    regressions.retain(|slug| before.get(slug) == Some(&TestResult::Pass));
+    let mut fixes = prev.failing_slugs();
+    fixes.retain(|slug| after.get(slug) == Some(&TestResult::Pass));
 
     Diff {
         prev_timestamp: prev.timestamp.clone(),
-        shared: prev_seen.intersection(&curr_seen).count(),
+        shared: before.keys().filter(|slug| after.contains_key(*slug)).count(),
         prev_total: prev.total,
         curr_total: curr.total,
         prev_pass: prev.passed,
@@ -334,4 +327,30 @@ impl Diff {
         }
         println!("{rule}");
     }
+}
+
+#[test]
+fn shared_skips_are_neither_fixes_nor_regressions() {
+    use crate::model::{TestExecution, TestResult::*};
+    let make_report = |outcomes: &[TestResult]| {
+        let mut report = TestReport::new("driver".into());
+        for (i, &result) in outcomes.iter().enumerate() {
+            report.add_execution(TestExecution {
+                path: i.to_string().into(),
+                language: "driver".into(),
+                category: ".".into(),
+                name: i.to_string(),
+                result,
+                message: String::new(),
+                duration_ms: 0,
+            });
+        }
+        report
+    };
+    let before = make_report(&[Pass, Fail, Skip, Fail, Skip, Pass]);
+    let after = make_report(&[Fail, Pass, Fail, Skip, Skip, Pass, Pass]);
+    let diff = compare(&before, &after);
+    assert_eq!(diff.shared, 6);
+    assert_eq!(diff.fixes, ["driver/1"]);
+    assert_eq!(diff.regressions, ["driver/0"]);
 }

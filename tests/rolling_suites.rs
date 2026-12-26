@@ -52,7 +52,7 @@ esac
         suites.push(suite);
     }
     let mut command = Command::new(env!("CARGO_BIN_EXE_testrunner"));
-    command.arg("run").args(&suites).args(["--runtime", &format!("/bin/sh {}", helper.display()),
+    command.current_dir(&fixture.directory).arg("run").args(&suites).args(["--runtime", &format!("/bin/sh {}", helper.display()),
         "--cold", "-j", "3", "--suites", "3", "--timeout", "5", "--save", "--results"])
         .arg(&results).env("EVENTS", &events).env("RELEASE", &release)
         .stdout(std::fs::File::create(&output).unwrap()).stderr(Stdio::null());
@@ -112,7 +112,7 @@ done
     }
     for _ in 0..8 {
         let mut command = Command::new(env!("CARGO_BIN_EXE_testrunner"));
-        command.arg("run").arg(&suite).arg("--vybex").arg(&helper)
+        command.current_dir(&fixture.directory).arg("run").arg(&suite).arg("--vybex").arg(&helper)
             .args(["--timeout", "2", "--save", "--progress", "--results"])
             .arg(fixture.directory.join("results")).env("WORKER_PIDS", &pids)
             .stdout(Stdio::null()).stderr(Stdio::null());

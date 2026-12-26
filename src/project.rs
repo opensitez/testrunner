@@ -1,0 +1,300 @@
+//! Project-specific selection and commands. No project crates are linked.
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use wait_timeout::ChildExt;
+
+#[derive(Default, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    #[default]
+    Vybe,
+    Command,
+    Jsonl,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    #[serde(skip)]
+    caller: PathBuf,
+    #[serde(skip)]
+    pub root: PathBuf,
+    #[serde(skip)]
+    test_root: Option<PathBuf>,
+    pub protocol: Protocol,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub result_adapter: Option<Vec<String>>,
+    #[serde(default)]
+    pub tests: Option<PathBuf>,
+    #[serde(default)]
+    pub suites: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub discovery_command: Option<Vec<String>>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub batch_size: Option<usize>,
+    #[serde(default)]
+    pub jobs: Option<usize>,
+    #[serde(default)]
+    pub timeout: Option<u64>,
+    #[serde(default)]
+    pub memory_limit_mb: Option<u64>,
+    #[serde(default)]
+    pub results: Option<PathBuf>,
+}
+
+impl Project {
+    pub fn load(args: &[String]) -> Result<Self> {
+        let explicit = crate::flag(args, "--config");
+        ensure!(
+            explicit.is_some() || !args.iter().any(|a| a == "--config"),
+            "--config needs a file"
+        );
+        let path = match explicit {
+            Some(path) => Some(PathBuf::from(path)),
+            None => std::env::current_dir()?
+                .ancestors()
+                .map(|p| p.join("testrunner.json"))
+                .find(|p| p.is_file()),
+        };
+        let Some(path) = path.as_deref() else {
+            ensure!(
+                !args.iter().any(|arg| arg == "--profile"),
+                "--profile requires a project config"
+            );
+            return Ok(Self {
+                command: vec!["target/debug/vybex".into()],
+                ..Self::default()
+            });
+        };
+        let mut config: Self = crate::profiles::parse(
+            args,
+            &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+        )
+        .with_context(|| format!("parsing {}", path.display()))?;
+        ensure!(
+            config.command.first().is_some_and(|s| !s.is_empty()),
+            "command requires a program"
+        );
+        ensure!(
+            config.jobs != Some(0) && config.timeout != Some(0),
+            "jobs and timeout must be positive"
+        );
+        ensure!(
+            (1..=4096).contains(&config.batch_size.unwrap_or(1)),
+            "batch_size must be 1..4096"
+        );
+        for token in ["{file}", "{files}", "{target}"] {
+            if config.command.iter().any(|arg| arg == token) {
+                ensure!(
+                    matches!(
+                        (token, &config.protocol),
+                        ("{file}", Protocol::Command) | ("{files}", Protocol::Jsonl)
+                    ),
+                    "invalid command placeholder {token} for {:?}",
+                    config.protocol
+                );
+            }
+        }
+        if config.protocol == Protocol::Vybe {
+            ensure!(
+                config.command.len() == 1 && config.env.is_empty(),
+                "vybe protocol takes only the executable"
+            );
+        }
+        if let Some(argv) = &config.result_adapter {
+            ensure!(
+                config.protocol == Protocol::Command,
+                "result_adapter requires command protocol"
+            );
+            ensure!(
+                argv.first().is_some_and(|s| !s.is_empty()),
+                "result_adapter requires a program"
+            );
+        }
+        if let Some(argv) = &config.discovery_command {
+            ensure!(
+                argv.first().is_some_and(|s| !s.is_empty()),
+                "discovery_command requires a program"
+            );
+        }
+        config.caller = std::env::current_dir()?;
+        // Resolve all relative paths, reports and executables consistently.
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::env::set_current_dir(dir)?;
+        }
+        config.root = std::env::current_dir()?;
+        Ok(config)
+    }
+
+    pub fn results_dir(&self, args: &[String]) -> PathBuf {
+        crate::flag(args, "--results")
+            .map(PathBuf::from)
+            .or_else(|| self.results.clone())
+            .unwrap_or_else(|| "results/testrunner".into())
+    }
+
+    pub fn resolve(&self, arg: &str, root: &Path) -> Option<PathBuf> {
+        if let Some(alias) = self.suites.get(arg) {
+            return Some(alias.clone());
+        }
+        if let Some(path) = self.resolve_path(arg, root) {
+            return Some(path);
+        }
+        // A URL variant is an opaque suffix for discovery and execution.
+        // Resolve the existing base file without interpreting slashes in
+        // queries or fragments as additional directory components.
+        self.discovery_command.as_ref()?;
+        let (base, suffix) = arg.split_at(arg.find(['?', '#'])?);
+        let mut path = self.resolve_path(base, root)?;
+        if !path.is_file() {
+            return None;
+        }
+        path.as_mut_os_string().push(suffix);
+        Some(path)
+    }
+
+    fn resolve_path(&self, arg: &str, root: &Path) -> Option<PathBuf> {
+        let local = self.caller.join(arg);
+        if self.caller != self.root && local.exists() && !Path::new(arg).is_absolute() {
+            let local = local.canonicalize().ok()?;
+            let relative = local.strip_prefix(&self.root).unwrap_or(&local);
+            return Some(if relative.as_os_str().is_empty() {
+                ".".into()
+            } else {
+                relative.to_owned()
+            });
+        }
+        crate::suites::resolve(arg, root)
+    }
+
+    // Cache once per run. Drivers can return fully qualified paths (Test262)
+    // or paths relative to the project (wcdriver). Never change argv or the
+    // original path used to match each JSONL record.
+    pub fn set_test_root(&mut self, root: &Path) {
+        self.test_root = root.canonicalize().ok();
+        self.tests = Some(root.to_owned());
+    }
+
+    pub fn identity<'a>(&self, path: &'a Path) -> &'a Path {
+        for prefix in [
+            self.test_root.as_deref(),
+            self.tests.as_deref(),
+            Some(&self.root),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(relative) = path.strip_prefix(prefix) {
+                if !relative.as_os_str().is_empty() {
+                    return relative;
+                }
+            }
+        }
+        path
+    }
+
+    pub fn collect(&self, root: &Path, timeout: u64) -> Result<Vec<PathBuf>> {
+        if let Some(argv) = &self.discovery_command {
+            let mut cmd = self.command_for(argv, &[root], "{target}");
+            let mut child = crate::safety::spawn(cmd.stdin(Stdio::null()).stdout(Stdio::piped()))?;
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(discover(&mut output));
+            })?;
+            let start = Instant::now();
+            let limit = Duration::from_secs(timeout);
+            let paths = rx.recv_timeout(limit).with_context(|| {
+                format!("discovery interrupted or timed out for {}", root.display())
+            })??;
+            let status = child
+                .wait_timeout(limit.saturating_sub(start.elapsed()))?
+                .with_context(|| format!("discovery timed out for {}", root.display()))?;
+            ensure!(status.success(), "discovery failed for {}", root.display());
+            return Ok(paths);
+        }
+        if self.protocol == Protocol::Vybe {
+            return Ok(crate::collect(&[root.to_owned()]));
+        }
+        if root.is_file() {
+            return Ok(vec![root.to_owned()]);
+        }
+        let mut paths = Vec::new();
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|entry| {
+                !self
+                    .exclude
+                    .iter()
+                    .any(|part| entry.file_name().to_string_lossy().contains(part))
+            })
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type().is_file()
+                && (self.extensions.is_empty()
+                    || self
+                        .extensions
+                        .iter()
+                        .any(|ext| path.extension().is_some_and(|v| v == ext.as_str())))
+            {
+                paths.push(path.to_owned());
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    pub fn command_for(&self, argv: &[String], files: &[&Path], token: &str) -> Command {
+        let mut cmd = Command::new(&argv[0]);
+        cmd.envs(&self.env);
+        let mut inserted = false;
+        for arg in &argv[1..] {
+            if arg == token {
+                cmd.args(files);
+                inserted = true;
+            } else {
+                cmd.arg(arg);
+            }
+        }
+        if !inserted {
+            cmd.args(files);
+        }
+        cmd
+    }
+}
+
+fn discover(output: &mut impl std::io::BufRead) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut line = Vec::new();
+    while let Some(chunk) = crate::output::read_event(output)? {
+        ensure!(
+            line.len() + chunk.bytes.len() <= 1024 * 1024,
+            "discovered path longer than 1 MiB"
+        );
+        line.extend(chunk.bytes);
+        if chunk.end_of_line {
+            let path = std::str::from_utf8(&line)?.trim_end_matches(['\r', '\n']);
+            if !path.is_empty() {
+                paths.push(PathBuf::from(path));
+            }
+            line.clear();
+        }
+    }
+    if !line.is_empty() {
+        paths.push(PathBuf::from(String::from_utf8(line)?));
+    }
+    Ok(paths)
+}

@@ -1,4 +1,4 @@
-//! Vybe test runner.
+//! Project-configured test runner with a backwards-compatible Vybe adapter.
 //!
 //! Two jobs:
 //!
@@ -10,6 +10,10 @@
 //! (`-g`, `--dap-port`, `--dump-ast`, `-t`) and with the language's real
 //! runtime, neither of which `cargo test` can offer.
 
+mod adapter;
+mod result_adapter;
+mod project;
+mod profiles;
 mod model;
 mod concurrency;
 mod reporter;
@@ -35,16 +39,19 @@ fn main() -> Result<()> {
         Some("dashboard") => cmd_dashboard(&args[1..]),
         _ => {
             eprintln!(
-                "vybe testrunner\n\n\
+                "testrunner\n\n\
                  Usage:\n  \
                  testrunner run <path>... [options]\n  \
                  testrunner summary <target>... [--results DIR]\n  \
                  testrunner dashboard [--results DIR] [--sort COL] [--desc]\n\n\
                  run options:\n  \
+                 --list          print discovered test paths without running them\n  \
+                 --config FILE   project settings (nearest testrunner.json)\n  \
+                 --profile NAME  select a named execution profile\n  \
                  --vybex PATH    vybex binary to drive      (default target/debug/vybex)\n  \
                  --runtime CMD   run under something else   (\"go run\", \"node\", \"python3\")\n  \
                  --cold          one fresh process per test (default: warm workers)\n  \
-                 -j N            parallel workers           (default: CPU/memory sized, at most 8)\n  \
+                 -j N            parallel workers           (default: project jobs or 12)\n  \
                  --suites N      active suites, rolling admission (default 3)\n  \
                  --memory-limit-mb N  worker data/RSS budget (default 512; 0 disables)\n  \
                  --timeout SECS  per-test deadline          (default 60)\n  \
@@ -55,8 +62,8 @@ fn main() -> Result<()> {
                  --durable-journal  sync each test start before dispatch (slower)\n  \
                  --verbose       stream every failure as it happens (default: report only)\n\n\
                  `summary` reads a log written by `run --save` and groups the\n\
-                 failures by category, worst first. `dashboard` totals EVERY\n\
-                 saved log, one row per language.\n\n\
+                 failures by category, worst first. `dashboard` shows\n\
+                 saved results by suite.\n\n\
                  A path may be a directory or a single test file. `run` writes a\n\
                  timestamped JSON report and diffs it against the previous run of\n\
                  the same runtime, naming regressions and newly-passing tests.\n"
@@ -84,7 +91,7 @@ fn positionals(args: &[String]) -> Vec<&String> {
         if arg.starts_with("--") || arg == "-j" {
             skip_next = !matches!(
                 arg.as_str(),
-                "--verbose" | "--cold" | "--progress" | "--json" | "--save" | "--durable-journal"
+                "--verbose" | "--cold" | "--progress" | "--json" | "--save" | "--durable-journal" | "--list"
             );
             continue;
         }
@@ -111,8 +118,10 @@ fn cmd_dashboard(args: &[String]) -> Result<()> {
     // `watch testrunner dashboard` loses the colour, because `watch` is not a
     // terminal and `style` correctly refuses to paint a pipe. `--watch` redraws
     // from inside the process instead, where stdout IS the terminal.
+    let project = project::Project::load(args)?;
+    let results_dir = project.results_dir(args);
     if !args.iter().any(|a| a == "--watch") {
-        return render_dashboard(args);
+        return render_dashboard(args, &results_dir, &project);
     }
     let secs: u64 = flag(args, "--interval")
         .and_then(|v| v.parse().ok())
@@ -121,7 +130,7 @@ fn cmd_dashboard(args: &[String]) -> Result<()> {
         // Home + erase-below, not erase-all: the screen is overwritten in place
         // so a redraw does not flash.
         print!("\x1b[H\x1b[J");
-        render_dashboard(args)?;
+        render_dashboard(args, &results_dir, &project)?;
         println!(
             "\n{}",
             style::grey(&format!("refreshing every {secs}s — ^C to stop"))
@@ -132,8 +141,7 @@ fn cmd_dashboard(args: &[String]) -> Result<()> {
     }
 }
 
-fn render_dashboard(args: &[String]) -> Result<()> {
-    let results_dir = PathBuf::from(flag(args, "--results").unwrap_or("results/testrunner"));
+fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Project) -> Result<()> {
     let saved_dir = results_dir.join("saved");
     let sort_by = flag(args, "--sort")
         .unwrap_or("percent")
@@ -145,6 +153,7 @@ fn render_dashboard(args: &[String]) -> Result<()> {
         ok: usize,
         failed: usize,
         timeout: usize,
+        skipped: usize,
         files: usize,
         /// Tests the in-flight log said it would run, when one is running.
         expected: usize,
@@ -168,20 +177,39 @@ fn render_dashboard(args: &[String]) -> Result<()> {
     // reported 11920 tests for a 5954-test suite at a blended 73% — neither
     // run's number — and `done` ran past 100%, because `expected` came from the
     // one log still in flight while ok/fail came from both.
-    let extracted = suite_dirs();
-    let logs: Vec<PathBuf> = extracted
-        .iter()
-        .map(|suite| saved_dir.join(format!("tests.{suite}.txt")))
-        .filter(|log| log.is_file())
-        .collect();
-    anyhow::ensure!(
-        !logs.is_empty(),
-        "no suite logs in {} — run `testrunner run tests/<suite> --save` first",
-        saved_dir.display()
-    );
+    let generic = project.protocol != project::Protocol::Vybe;
+    let extracted = if generic {
+        project.suites.keys().cloned().collect()
+    } else {
+        suite_dirs()
+    };
+    let mut logs = std::collections::BTreeMap::new();
+    if generic {
+        // A generic driver can run unrelated targets, or a whole suite and a
+        // subset in different invocations. Keep each log separate.
+        for entry in std::fs::read_dir(&saved_dir).into_iter().flatten() {
+            let log = entry?.path();
+            if log.is_file() && log.extension().is_some_and(|ext| ext == "txt") {
+                let suite = project.suites.iter()
+                    .find(|(_, path)| saved_log_path(results_dir, path) == log)
+                    .map(|(alias, _)| alias.clone())
+                    .unwrap_or_else(|| log.file_stem().unwrap().to_string_lossy().into_owned());
+                logs.insert(log, Some(suite));
+            }
+        }
+    } else {
+        for suite in &extracted {
+            let log = saved_dir.join(format!("tests.{suite}.txt"));
+            if log.is_file() {
+                logs.insert(log, None);
+            }
+        }
+    }
+    anyhow::ensure!(!logs.is_empty(),
+        "no suite logs in {} — run `testrunner run <suite> --save` first", saved_dir.display());
 
     let now = std::time::SystemTime::now();
-    for log in &logs {
+    for (log, suite) in &logs {
         let text = std::fs::read_to_string(log)?;
         // A run in flight has written its `running N tests` header and some
         // verdicts, but not the closing `test result:` line — `--save` streams
@@ -216,7 +244,7 @@ fn render_dashboard(args: &[String]) -> Result<()> {
         // vanished from the table and reappeared under "never saved" — advice
         // to start a run that was already running.
         let mut seen_langs: std::collections::BTreeSet<String> = Default::default();
-        if let Some(named) = lang_from_log(log) {
+        if let Some(named) = suite.clone().or_else(|| lang_from_log(log)) {
             seen_langs.insert(named);
         }
         for line in text.lines() {
@@ -226,10 +254,11 @@ fn render_dashboard(args: &[String]) -> Result<()> {
             let Some((slug, verdict)) = rest.rsplit_once(" ... ") else {
                 continue;
             };
-            let lang = slug.split('/').next().unwrap_or(slug).to_string();
+            let lang = suite.clone().unwrap_or_else(|| slug.split('/').next().unwrap_or(slug).to_string());
             let row = rows.entry(lang.clone()).or_default();
             match verdict {
                 "ok" => row.ok += 1,
+                "ignored" => row.skipped += 1,
                 "TIMEOUT" => row.timeout += 1,
                 "FAILED" => row.failed += 1,
                 _ => continue,
@@ -258,8 +287,9 @@ fn render_dashboard(args: &[String]) -> Result<()> {
         }
     }
 
+    let completed = |r: &Row| r.ok + r.failed + r.timeout + r.skipped;
     let pct = |r: &Row| -> f64 {
-        let total = r.ok + r.failed + r.timeout;
+        let total = completed(r);
         if total == 0 {
             0.0
         } else {
@@ -273,9 +303,10 @@ fn render_dashboard(args: &[String]) -> Result<()> {
             "name" | "suite" => a.0.cmp(b.0),
             "ok" | "pass" => a.1.ok.cmp(&b.1.ok),
             "fail" | "failed" => a.1.failed.cmp(&b.1.failed),
+            "skip" | "skipped" => a.1.skipped.cmp(&b.1.skipped),
             "timeout" => a.1.timeout.cmp(&b.1.timeout),
             "total" => {
-                (a.1.ok + a.1.failed + a.1.timeout).cmp(&(b.1.ok + b.1.failed + b.1.timeout))
+                completed(a.1).cmp(&completed(b.1))
             }
             _ => pct(a.1)
                 .partial_cmp(&pct(b.1))
@@ -296,15 +327,15 @@ fn render_dashboard(args: &[String]) -> Result<()> {
     // nothing — the table lines up in a pipe (colour off) and comes apart on a
     // terminal, which is the one place anybody reads it.
     macro_rules! row {
-        ($icon:expr, $name:expr, $pct:expr, $ok:expr, $fail:expr, $to:expr, $total:expr,
+        ($icon:expr, $name:expr, $pct:expr, $ok:expr, $fail:expr, $to:expr, $skip:expr, $total:expr,
          $done:expr, $tail:expr) => {
             // Trimmed: a row with no tail would otherwise end in two spaces,
             // and trailing whitespace in a log is noise a diff will find.
             println!(
                 "{}",
                 format!(
-                    "{} {} {} {} {} {} {} {}  {}",
-                    $icon, $name, $pct, $ok, $fail, $to, $total, $done, $tail
+                    "{} {} {} {} {} {} {} {} {}  {}",
+                    $icon, $name, $pct, $ok, $fail, $to, $skip, $total, $done, $tail
                 )
                 .trim_end()
             )
@@ -326,9 +357,9 @@ fn render_dashboard(args: &[String]) -> Result<()> {
         .unwrap_or(0)
         .max(7)
         + 1;
-    // The columns through `done` are 42 wide plus the name; `updated` is free
+    // The columns through `done` are 48 wide plus the name; `updated` is free
     // text and is not ruled.
-    let rule = style::grey(&"─".repeat(42 + name_w));
+    let rule = style::grey(&"─".repeat(48 + name_w));
     row!(
         " ",
         style::bold(&format!("{:<name_w$}", "suite")),
@@ -336,12 +367,14 @@ fn render_dashboard(args: &[String]) -> Result<()> {
         head("ok", 6),
         head("fail", 6),
         head("t/o", 4),
+        head("skip", 5),
         head("total", 7),
         head("done", 5),
         style::bold("updated")
     );
     println!("{rule}");
 
+    let mut t_skip = 0;
     let (mut t_ok, mut t_fail, mut t_to, mut t_want) = (0usize, 0usize, 0usize, 0usize);
     let dash = |w: usize| style::grey(&format!("{:>w$}", "—"));
     // A suite whose saver exists but has produced no verdict yet has nothing to
@@ -349,9 +382,9 @@ fn render_dashboard(args: &[String]) -> Result<()> {
     // which look the same because they mean the same thing: no data.
     let (measured, queued): (Vec<_>, Vec<_>) = ordered
         .iter()
-        .partition(|(_, r)| r.ok + r.failed + r.timeout > 0);
+        .partition(|(_, r)| completed(r) > 0);
     for (lang, r) in &measured {
-        let total = r.ok + r.failed + r.timeout;
+        let total = completed(r);
         // A finished log never announced an expectation, and it does not need
         // to: what it ran IS the suite.
         let want = if r.expected > 0 { r.expected } else { total };
@@ -393,6 +426,7 @@ fn render_dashboard(args: &[String]) -> Result<()> {
             format!("{:>6}", r.ok),
             format!("{:>6}", r.failed),
             format!("{:>4}", r.timeout),
+            format!("{:>5}", r.skipped),
             format!("{total:>7}"),
             // A partial row is the one whose `done` matters, so it is the one
             // that gets the colour.
@@ -406,6 +440,7 @@ fn render_dashboard(args: &[String]) -> Result<()> {
         t_ok += r.ok;
         t_fail += r.failed;
         t_to += r.timeout;
+        t_skip += r.skipped;
         t_want += want;
     }
     // Its saver exists and its PID is alive, but its wave has not come up yet.
@@ -418,6 +453,7 @@ fn render_dashboard(args: &[String]) -> Result<()> {
             dash(6),
             dash(6),
             dash(4),
+            dash(5),
             dash(7),
             dash(5),
             style::grey("queued")
@@ -437,6 +473,7 @@ fn render_dashboard(args: &[String]) -> Result<()> {
             dash(6),
             dash(6),
             dash(4),
+            dash(5),
             dash(7),
             dash(5),
             // No tail. The grey `·` and the dashes already say there is no
@@ -445,7 +482,7 @@ fn render_dashboard(args: &[String]) -> Result<()> {
         );
     }
 
-    let grand = t_ok + t_fail + t_to;
+    let grand = t_ok + t_fail + t_to + t_skip;
     let overall = if grand == 0 {
         0.0
     } else {
@@ -455,27 +492,32 @@ fn render_dashboard(args: &[String]) -> Result<()> {
     let stale = ordered.iter().filter(|(_, r)| r.interrupted).count();
     let bold_at = |t: String, w: usize| style::bold(&format!("{t:>w$}"));
     println!("{rule}");
-    row!(
-        " ",
-        style::bold(&format!("{:<name_w$}", "TOTAL")),
-        bold_at(format!("{overall:.1}%"), 6),
-        bold_at(t_ok.to_string(), 6),
-        bold_at(t_fail.to_string(), 6),
-        bold_at(t_to.to_string(), 4),
-        bold_at(grand.to_string(), 7),
-        bold_at(
-            format!(
-                "{:.0}%",
-                if t_want == 0 {
-                    0.0
-                } else {
-                    100.0 * grand as f64 / t_want as f64
-                }
+    if generic && logs.len() > 1 {
+        println!("Saved targets may overlap. Percentages are per target.");
+    } else {
+        row!(
+            " ",
+            style::bold(&format!("{:<name_w$}", "TOTAL")),
+            bold_at(format!("{overall:.1}%"), 6),
+            bold_at(t_ok.to_string(), 6),
+            bold_at(t_fail.to_string(), 6),
+            bold_at(t_to.to_string(), 4),
+            bold_at(t_skip.to_string(), 5),
+            bold_at(grand.to_string(), 7),
+            bold_at(
+                format!(
+                    "{:.0}%",
+                    if t_want == 0 {
+                        0.0
+                    } else {
+                        100.0 * grand as f64 / t_want as f64
+                    }
+                ),
+                5
             ),
-            5
-        ),
-        ""
-    );
+            ""
+        );
+    }
     // A status line of its own, not a cell on the TOTAL row: a suite still
     // running, or one whose process died mid-log, makes its own percentage a
     // partial population, and that is a sentence, not a column.
@@ -505,7 +547,8 @@ fn render_dashboard(args: &[String]) -> Result<()> {
 /// a `grep FAIL` one-liner: `FAILED` also appears in the `test result:` line,
 /// and `TIMEOUT` is a separate verdict a naive grep would miss entirely.
 fn cmd_summary(args: &[String]) -> Result<()> {
-    let results_dir = PathBuf::from(flag(args, "--results").unwrap_or("results/testrunner"));
+    let project = project::Project::load(args)?;
+    let results_dir = project.results_dir(args);
     let saved_dir = results_dir.join("saved");
     let targets = positionals(args);
     anyhow::ensure!(
@@ -514,7 +557,20 @@ fn cmd_summary(args: &[String]) -> Result<()> {
     );
 
     for target in targets {
-        let logs = resolve_saved(&saved_dir, target);
+        let logs = if project.protocol != project::Protocol::Vybe {
+            let root = project.tests.as_deref().unwrap_or_else(|| Path::new("tests"));
+            let path = project.resolve(target, root).unwrap_or_else(|| target.into());
+            let log = saved_log_path(&results_dir, &path);
+            if log.is_file() {
+                vec![log]
+            } else if Path::new(target).extension().is_some_and(|ext| ext == "txt") && Path::new(target).is_file() {
+                vec![target.into()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            resolve_saved(&saved_dir, target)
+        };
         if logs.is_empty() {
             eprintln!(
                 "[testrunner] no saved log for `{target}` in {}",
@@ -676,7 +732,7 @@ fn print_saved_summary(target: &str, paths: &[PathBuf]) -> Result<()> {
 
     let bad = failed + timed_out;
     println!(
-        "   {passed} passed, {bad} not passing ({:.1}%) of {total}{}",
+        "   {passed} passed, {bad} failed ({:.1}%), {ignored} skipped of {total}{}",
         100.0 * bad as f64 / total as f64,
         if timed_out > 0 {
             format!(" — {timed_out} timed out")
@@ -736,10 +792,15 @@ fn warn_if_debug_binary(vybex: &std::path::Path) {
 // ── run ─────────────────────────────────────────────────────────────────────
 
 fn cmd_run(args: &[String]) -> Result<()> {
-    let vybex = PathBuf::from(flag(args, "--vybex").unwrap_or("target/debug/vybex"));
-    warn_if_debug_binary(&vybex);
+    let mut config = project::Project::load(args)?;
+    let generic = config.protocol != project::Protocol::Vybe;
+    let vybex = PathBuf::from(flag(args, "--vybex").unwrap_or(&config.command[0]));
+    if !generic { warn_if_debug_binary(&vybex); }
     let runtime: Option<Vec<String>> =
         flag(args, "--runtime").map(|cmd| cmd.split_whitespace().map(str::to_string).collect());
+    anyhow::ensure!(runtime.as_ref().is_none_or(|cmd| !cmd.is_empty()), "--runtime requires a command");
+    anyhow::ensure!(!generic || (runtime.is_none() && flag(args, "--vybex").is_none()),
+        "--runtime and --vybex apply only to the vybe protocol");
     let verbose = args.iter().any(|a| a == "--verbose");
     // Warm workers are the default; `--cold` forces one fresh process per test,
     // which is the only way to prove a reset is not leaking state between them.
@@ -761,25 +822,26 @@ fn cmd_run(args: &[String]) -> Result<()> {
     // 60s, matching the point at which cargo declares a test worth mentioning.
     let timeout: u64 = flag(args, "--timeout")
         .and_then(|n| n.parse().ok())
-        .unwrap_or(60);
+        .or(config.timeout).unwrap_or(60);
     anyhow::ensure!(timeout > 0, "--timeout must be greater than zero");
     let memory_mb: u64 = match flag(args, "--memory-limit-mb") {
         Some(value) => value.parse().context("invalid --memory-limit-mb")?,
-        None => 512,
+        None => config.memory_limit_mb.unwrap_or(512),
     };
     safety::configure(memory_mb);
-    let results_dir = PathBuf::from(flag(args, "--results").unwrap_or("results/testrunner"));
+    let results_dir = config.results_dir(args);
     // Rolling suite admission is independent of the shared worker count (-j).
     let suites_at_once: usize = flag(args, "--suites")
         .and_then(|n| n.parse().ok())
         .unwrap_or(3)
         .max(1);
-    let root = PathBuf::from(flag(args, "--tests").unwrap_or("tests"));
+    let root = flag(args, "--tests").map(PathBuf::from).or_else(|| config.tests.clone()).unwrap_or_else(|| "tests".into());
+    config.set_test_root(&root);
     let targets = positionals(args);
     anyhow::ensure!(!targets.is_empty(), "no suites or paths given");
     let mut roots = Vec::new();
     for target in &targets {
-        let resolved = suites::resolve(target, &root).with_context(|| {
+        let resolved = config.resolve(target, &root).with_context(|| {
             format!(
                 "no such suite or path: `{target}` (looked for it and for {}/{target})",
                 root.display()
@@ -793,7 +855,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
     let mut files = Vec::new();
     let mut owner: std::collections::HashMap<PathBuf, usize> = Default::default();
     for (i, root) in roots.iter().enumerate() {
-        for file in collect(std::slice::from_ref(root)) {
+        for file in config.collect(root, timeout)? {
             if owner.contains_key(&file) {
                 continue;
             }
@@ -804,14 +866,29 @@ fn cmd_run(args: &[String]) -> Result<()> {
     files.sort();
     anyhow::ensure!(!files.is_empty(), "no test files found");
 
+    if args.iter().any(|arg| arg == "--list") {
+        use std::io::{self, Write};
+        let mut out = io::stdout().lock();
+        for file in files {
+            if let Err(error) = writeln!(out, "{}", file.display()) {
+                if error.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(error.into());
+            }
+        }
+        return Ok(());
+    }
+
     // Account for memory budgets and warm spares without forcing all machines
     // down to two workers. Explicit concurrency remains the caller's choice.
     let threads = flag(args, "-j")
         .and_then(|n| n.parse().ok())
-        .unwrap_or_else(concurrency::default_jobs);
+        .or(config.jobs).unwrap_or_else(concurrency::default_jobs);
     anyhow::ensure!(threads > 0, "-j must be greater than zero");
     let under = match &runtime {
         Some(cmd) => cmd.join(" "),
+        None if generic => config.command.join(" "),
         None => vybex.display().to_string(),
     };
     let mut groups = vec![Vec::new(); roots.len()];
@@ -825,8 +902,10 @@ fn cmd_run(args: &[String]) -> Result<()> {
         } else {
             String::new()
         },
-        if runtime.is_some() || cold {
+        if runtime.is_some() || cold || config.protocol == project::Protocol::Command {
             "cold"
+        } else if generic {
+            "batch"
         } else {
             "warm"
         },
@@ -886,6 +965,8 @@ fn cmd_run(args: &[String]) -> Result<()> {
                     timeout, &|seconds| announce(file, seconds), &|pid| start(file, pid)),
                 &note,
             ),
+            None if generic => adapter::run(&config, schedule.clone(), threads, timeout, cold,
+                &note, &announce, &start),
             None if cold => run::run_each_scheduled(
                 schedule.clone(), threads,
                 |file, mode| run::run_case(&vybex, file, mode, timeout,

@@ -77,6 +77,10 @@ impl Schedule {
 
     /// Wait only when admitted lanes have in-flight work but no queued case.
     pub fn pop(&self) -> Option<PathBuf> {
+        self.pop_ready(true)
+    }
+
+    fn pop_ready(&self, wait: bool) -> Option<PathBuf> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         loop {
             if state.cancelled || state.remaining == 0 {
@@ -90,6 +94,7 @@ impl Schedule {
                     return Some(path);
                 }
             }
+            if !wait { return None; }
             state = self
                 .changed
                 .wait(state)
@@ -145,6 +150,12 @@ impl Schedule {
             .unwrap_or_else(|error| error.into_inner())
             .remaining
             == 0
+    }
+
+    /// Never wait for the next lane while holding a partial batch. Those
+    /// leases have to finish before the next lane can be admitted.
+    pub(crate) fn try_lease(self: &Arc<Self>) -> Option<Lease> {
+        self.pop_ready(false).map(|path| Lease { schedule: self.clone(), path: Some(path) })
     }
 
     pub(crate) fn lease(self: &Arc<Self>) -> Option<Lease> {

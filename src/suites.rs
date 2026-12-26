@@ -36,6 +36,7 @@ pub struct Suite {
     pub bar: ProgressBar,
     pub ok: AtomicUsize,
     pub failed: AtomicUsize,
+    pub skipped: AtomicUsize,
     pub timeouts: AtomicUsize,
     label: String,
     timing: Arc<Mutex<Timing>>,
@@ -71,6 +72,7 @@ pub struct Summary {
     pub label: String,
     pub passed: usize,
     pub failed: usize,
+    pub skipped: usize,
     pub timeouts: usize,
     pub seconds: f64,
     pub rate: f64,
@@ -120,6 +122,7 @@ impl Table {
                     bar,
                     ok: AtomicUsize::new(0),
                     failed: AtomicUsize::new(0),
+                    skipped: AtomicUsize::new(0),
                     timeouts: AtomicUsize::new(0),
                     label: lang.clone(),
                     timing,
@@ -171,6 +174,9 @@ impl Table {
             TestResult::Pass => {
                 suite.ok.fetch_add(1, Ordering::Relaxed);
             }
+            TestResult::Skip => {
+                suite.skipped.fetch_add(1, Ordering::Relaxed);
+            }
             TestResult::Timeout => {
                 suite.failed.fetch_add(1, Ordering::Relaxed);
                 suite.timeouts.fetch_add(1, Ordering::Relaxed);
@@ -183,8 +189,9 @@ impl Table {
         let ok = suite.ok.load(Ordering::Relaxed);
         let bad = suite.failed.load(Ordering::Relaxed);
         let tos = suite.timeouts.load(Ordering::Relaxed);
-        let done = ok + bad;
-        let mut msg = format!("{ok} ok / {bad} fail ({:.0}%)", pct(bad, done));
+        let skipped = suite.skipped.load(Ordering::Relaxed);
+        let done = ok + bad + skipped;
+        let mut msg = format!("{ok} ok / {bad} fail ({:.0}%) / {skipped} skip", pct(bad, done));
         if tos > 0 {
             msg.push_str(&format!("  {tos} t/o"));
         }
@@ -192,15 +199,16 @@ impl Table {
         suite.bar.inc(1);
         if complete { suite.bar.finish(); }
 
-        let (all_ok, all_bad): (usize, usize) = self.suites.iter().fold((0, 0), |(o, b), s| {
+        let (all_ok, all_bad, all_skipped) = self.suites.iter().fold((0, 0, 0), |(o, b, k), s| {
             (
                 o + s.ok.load(Ordering::Relaxed),
                 b + s.failed.load(Ordering::Relaxed),
+                k + s.skipped.load(Ordering::Relaxed),
             )
         });
         self.total.set_message(format!(
-            "{all_ok} ok / {all_bad} fail ({:.1}%)",
-            pct(all_bad, all_ok + all_bad)
+            "{all_ok} ok / {all_bad} fail ({:.1}%) / {all_skipped} skip",
+            pct(all_bad, all_ok + all_bad + all_skipped)
         ));
         self.total.inc(1);
     }
@@ -214,6 +222,7 @@ impl Table {
                 label: suite.label.clone(),
                 passed: suite.ok.load(Ordering::Relaxed),
                 failed: suite.failed.load(Ordering::Relaxed),
+                skipped: suite.skipped.load(Ordering::Relaxed),
                 timeouts: suite.timeouts.load(Ordering::Relaxed),
                 seconds: timing.elapsed(now).as_secs_f64(),
                 rate: timing.rate(now),

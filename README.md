@@ -1,12 +1,148 @@
 # testrunner
 
-Extracts the native Rust test suites into standalone source files, and runs them
-through the real `vybex` binary — or through `go run`, `node`, `python3`.
+Run external programs with a bounded worker pool, per-case deadlines, saved logs
+and JSON reports. This Rust package has no project-specific dependencies. Build
+the Vybe workspace member with `cargo build -p testrunner --release`, or copy
+`Cargo.toml`, `Cargo.lock`, `src/` and `tests/` outside the workspace and run
+`cargo test --locked` and `cargo build --release --locked`. Put the resulting
+`testrunner` on PATH. Build the selected project driver separately.
 
-Same shape as `ecma/testecma` (warm worker pool, timestamped JSON reports,
-run-over-run comparison), generalised from one language to sixteen.
+## Choose a project
 
-## Why it exists
+From a trusted checkout, `run` searches upward for the nearest `testrunner.json`.
+Use `--config FILE` to select another one. Treat configs as executable code,
+including during discovery. Commands, suite paths and report directories are
+relative to the config directory. A positional target can be a suite alias, an
+existing path relative to your calling directory, or a path under `tests`.
+When no config exists the original Vybe defaults apply.
+
+| Project directory | Example |
+| --- | --- |
+| Vybe | `testrunner run go --json` |
+| Webcore | `testrunner run css/css-color --list` |
+| Webcore | `testrunner run replay --json --save` |
+| JS Engine | `testrunner run language/expressions --json` |
+
+Use `wpt` or `test262` for the corresponding full tree. Webcore delegates
+discovery and execution to release wcdriver with XML enabled. JS Engine uses
+the release test262_parse example, reporting one verdict per file across
+its modes. Each project defines the executable path in its own config.
+
+See [named execution profiles](PROFILES.md) for selecting a driver or suite setup with `--profile NAME`.
+
+## Add any program
+
+```json
+{
+  "protocol": "command",
+  "command": ["python3", "check.py", "{file}"],
+  "tests": "cases",
+  "suites": {"quick": "cases/small"},
+  "extensions": ["txt", "csv"],
+  "exclude": ["fixture", ".cache"],
+  "env": {"LANG": "C"},
+  "jobs": 2,
+  "timeout": 60,
+  "memory_limit_mb": 512,
+  "results": "results/testrunner"
+}
+```
+
+Run `testrunner run quick --list` to inspect discovery, then
+`testrunner run quick --json`. Arguments are passed directly as an array
+without a shell. Placeholders occupy a complete argument. Omit one to append
+the input at the end. Discovery walks the selected directory recursively,
+filtering extensions and excluding names containing the listed strings.
+A direct file bypasses filters. Optional `"discovery_command": ["driver",
+"--list", "{target}"]` replaces the walk with a program that prints one
+UTF-8 test path per line and exits successfully. Each discovery invocation
+uses the configured timeout and paths are limited to 1 MiB each. Paths are
+sorted and deduplicated. The report uses IDs relative to the test root while
+the driver receives the discovered paths unchanged.
+
+* `command` starts a process per case. Exit zero passes.
+* `jsonl` runs batches using e.g. `"command": ["driver", "--json", "{files}"]`.
+  Set `batch_size` from 1 to 4096 (default 32), or use `--cold` for one case.
+  Flush one newline-terminated JSON object per input in order to stdout,
+  e.g. `{"path":"cases/a.txt","result":"PASS"}`. Send diagnostics to stderr.
+  The path must match the input. Results include PASS, FAIL, ERROR, SKIP,
+  NOTEST and TIMEOUT. Each record can use up to 16 MiB, with 64 KiB retained
+  for diagnostics. A crash, timeout or malformed response marks the current
+  case and requeues the unanswered tail. A reported failure keeps the batch
+  running. IDs include parent directories, extension, query and fragment.
+* `vybe` takes only the executable in `command` and uses the existing persistent
+  worker protocol. The original extraction, runtime comparison and debugger
+  instructions below apply to Vybe.
+
+CLI settings such as `-j`, `--timeout` (seconds), `--memory-limit-mb`,
+`--tests` and `--results` override project defaults. Use `--save` for text logs,
+`summary` and `dashboard`, or `--json` for timestamped reports and comparisons.
+
+## Decode another application's results
+
+An existing executable can keep its stdout format and exit codes. Add
+`result_adapter` to a `command` config. Both programs run in the project
+directory with the configured environment. The decoder argv is literal and
+receives no extra arguments. The decoder can read a sidecar file named for
+the input path, or inspect both captured streams. Keep sidecars per case when
+running concurrently.
+
+Try this in a new directory with Python 3 and `testrunner` on PATH.
+Create `testrunner.json` with the following content.
+
+```json
+{
+  "protocol": "command",
+  "command": ["python3", "-c", "import sys; print(open(sys.argv[1]).read().strip()); sys.exit(7)", "{file}"],
+  "result_adapter": ["python3", "decode.py"],
+  "extensions": ["case"],
+  "tests": "cases",
+  "timeout": 15
+}
+```
+
+Save the following decoder as `decode.py`.
+
+```python
+import json
+import sys
+
+request = json.load(sys.stdin)
+if request["version"] != 1:
+    sys.exit("Unsupported request version")
+passed = (request["exit_code"] == 7
+          and not request["stdout_truncated"]
+          and request["stdout"].strip() == "OK")
+print(json.dumps({
+    "version": 1,
+    "result": "PASS" if passed else "FAIL",
+    "message": "" if passed else "Expected OK and exit code 7"
+}))
+```
+
+```sh
+mkdir cases
+echo OK > cases/success.case
+testrunner run cases --json
+```
+
+The version 1 request is one JSON object on stdin followed by EOF.
+
+```json
+{"version":1,"path":"cases/success.case","success":false,"exit_code":7,"duration_ms":14,"stdout":"OK\n","stderr":"","stdout_truncated":false,"stderr_truncated":false}
+```
+
+`exit_code` is null for termination without an exit code. Each stream retains
+its first 64 KiB, decodes invalid UTF-8 with replacement characters and reports
+truncation independently. The decoder must exit zero and print one UTF-8 JSON
+object of at most 64 KiB containing exactly `version` (1), `result` (PASS,
+FAIL, SKIP, TIMEOUT or ERROR) and an optional string `message`. Diagnostics
+belong on stderr. Invalid responses and decoder failures count as errors.
+The two processes share one deadline. Timeouts and memory violations are
+runner verdicts and cannot be overridden by the decoder. For programs that
+need persistent state or batched inputs, implement discovery and JSONL instead.
+
+## Vybe workflows
 
 Two costs, both removed:
 

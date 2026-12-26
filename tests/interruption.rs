@@ -25,7 +25,7 @@ fn interruption_case(durable: bool) {
     let results = directory.join("results");
     let pid_file = directory.join("child.pid");
     let mut command = Command::new(env!("CARGO_BIN_EXE_testrunner"));
-    command.args(["run", test.to_str().unwrap(), "--runtime",
+    command.current_dir(&directory).args(["run", test.to_str().unwrap(), "--runtime",
             &format!("/bin/sh {}", helper.display()), "--cold", "-j", "1",
             "--timeout", "30", "--save", "--results", results.to_str().unwrap()])
         .env("PID_FILE", &pid_file).stdout(Stdio::null()).stderr(Stdio::null());

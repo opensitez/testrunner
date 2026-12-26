@@ -386,6 +386,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "indicatif",
+ "libc",
  "rayon",
  "serde",
  "serde_json",

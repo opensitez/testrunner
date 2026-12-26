@@ -36,7 +36,11 @@ impl TestExecution {
     /// `go/json_marshal/marshal_bool_true` — the identity used in reports and
     /// the one a person types to re-run a single case.
     pub fn slug(&self) -> String {
-        format!("{}/{}/{}", self.language, self.category, self.name)
+        if self.category == "." {
+            format!("{}/{}", self.language, self.name)
+        } else {
+            format!("{}/{}/{}", self.language, self.category, self.name)
+        }
     }
 }
 
