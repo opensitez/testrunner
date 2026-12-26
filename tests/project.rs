@@ -445,3 +445,58 @@ fn explicit_profile_requires_project() {
         "{out:?}"
     );
 }
+
+#[test]
+fn installation_can_be_identified_without_loading_project_settings() {
+    let f = Fixture::new(json!({"invalid": true}));
+    for args in [&["--help"][..], &["run", "--help"], &["summary", "-h"], &["dashboard", "--help"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_testrunner"))
+            .current_dir(&f.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("testrunner.json"));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_testrunner"))
+        .current_dir(&f.0)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        concat!("testrunner ", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn dashboard_shows_categories_until_a_full_vybe_suite_is_saved() {
+    let f = Fixture::new(json!({
+        "protocol":"vybe", "command":["vybex"], "tests":"cases", "results":"out"
+    }));
+    fs::create_dir_all(f.0.join("cases/go")).unwrap();
+    let saved = f.0.join("out/saved");
+    fs::create_dir_all(&saved).unwrap();
+    let log = "running 1 tests\ntest go/json/example ... ok\ntest result: ok. 1 passed\n";
+    let dashboard = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_testrunner"))
+            .current_dir(f.0.join("nested"))
+            .arg("dashboard")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fs::write(saved.join("cases.go.json.txt"), log).unwrap();
+    fs::write(saved.join("cases.go.json.example.go.txt"), log).unwrap();
+    let categories = dashboard();
+    assert!(categories.contains("cases.go.json"));
+    assert!(categories.contains("may overlap"));
+    assert!(!categories.contains("TOTAL"));
+    fs::write(saved.join("cases.go.txt"), log).unwrap();
+    let suites = dashboard();
+    assert!(!suites.contains("cases.go.json"));
+    assert!(suites.contains("TOTAL"));
+    assert_eq!(suites.matches("100.0%").count(), 2);
+}

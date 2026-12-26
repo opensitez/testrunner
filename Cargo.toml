@@ -3,11 +3,8 @@ name = "testrunner"
 version = "0.1.0"
 edition = "2024"
 
-# A workspace member with ZERO Vybe dependencies. The zero deps — not the
-# membership — are what keep it out of the 20-crate relink: it drives the
-# already-built `vybex` binary as a subprocess, so cargo has no reason to
-# rebuild it when the compiler changes. (`testecma` links vybe_compiler and
-# vybe_runtime directly, which is exactly why it rebuilds with everything.)
+description = "Configurable test scheduling, process supervision and regression reports"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1"

@@ -1,14 +1,5 @@
 //! Project-configured test runner with a backwards-compatible Vybe adapter.
-//!
-//! Two jobs:
-//!
-//!   testrunner run <path>...                 run those sources, verdict = exit code
-//!
-//! It links nothing from Vybe and drives the already-built `vybex` as a
-//! subprocess, so a compiler edit never rebuilds it — which is the whole point.
-//! It also means every test file is reachable with vybex's own instrumentation
-//! (`-g`, `--dap-port`, `--dump-ast`, `-t`) and with the language's real
-//! runtime, neither of which `cargo test` can offer.
+//! Drivers run as external processes selected by the project configuration.
 
 mod adapter;
 mod result_adapter;
@@ -31,43 +22,59 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+const HELP: &str = "\
+testrunner — run a project's tests with its configured driver
+
+Usage:
+  testrunner run <suite-or-path>... [options]
+  testrunner summary <suite-or-path>... [options]
+  testrunner dashboard [--sort COL] [--desc] [--watch] [options]
+
+Project options:
+  --config FILE       use this file instead of the nearest testrunner.json
+  --profile NAME      select a named execution profile
+  --results DIR       override the report directory
+
+Run options:
+  --list              print discovered tests without running them
+  --tests DIR         override the test root
+  --cold              start a fresh process for each case
+  -j N                set the number of workers
+  --suites N          limit active suites (default 3)
+  --memory-limit-mb N set the per-worker memory budget (0 disables)
+  --timeout SECS      set the per-case deadline
+  --progress          show a live table by suite
+  --json              write a JSON report and compare with the previous run
+  --save              save logs for summary and dashboard
+  --durable-journal   sync each start before dispatch
+  --verbose           stream failures as they happen
+
+Vybe options:
+  --vybex PATH        override the Vybe executable
+  --runtime CMD       use an external runtime such as node or go run
+
+Only use trusted projects. Discovery can run commands from the config.";
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    let command = args.first().map(String::as_str);
+    if matches!(command, Some("-V" | "--version")) {
+        println!("testrunner {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if matches!(command, Some("help" | "-h" | "--help"))
+        || (matches!(command, Some("run" | "summary" | "dashboard"))
+            && matches!(args.get(1).map(String::as_str), Some("-h" | "--help")))
+    {
+        println!("{HELP}");
+        return Ok(());
+    }
+    match command {
         Some("run") => cmd_run(&args[1..]),
         Some("summary") => cmd_summary(&args[1..]),
         Some("dashboard") => cmd_dashboard(&args[1..]),
         _ => {
-            eprintln!(
-                "testrunner\n\n\
-                 Usage:\n  \
-                 testrunner run <path>... [options]\n  \
-                 testrunner summary <target>... [--results DIR]\n  \
-                 testrunner dashboard [--results DIR] [--sort COL] [--desc]\n\n\
-                 run options:\n  \
-                 --list          print discovered test paths without running them\n  \
-                 --config FILE   project settings (nearest testrunner.json)\n  \
-                 --profile NAME  select a named execution profile\n  \
-                 --vybex PATH    vybex binary to drive      (default target/debug/vybex)\n  \
-                 --runtime CMD   run under something else   (\"go run\", \"node\", \"python3\")\n  \
-                 --cold          one fresh process per test (default: warm workers)\n  \
-                 -j N            parallel workers           (default: project jobs or 12)\n  \
-                 --suites N      active suites, rolling admission (default 3)\n  \
-                 --memory-limit-mb N  worker data/RSS budget (default 512; 0 disables)\n  \
-                 --timeout SECS  per-test deadline          (default 60)\n  \
-                 --results DIR   report directory           (default results/testrunner)\n  \
-                 --progress      live per-suite table       (default: cargo-test output)\n  \
-                 --json          write the timestamped JSON report + regression diff\n  \
-                 --save          write the plain test log to results/<dir>/saved/<target>.txt\n  \
-                 --durable-journal  sync each test start before dispatch (slower)\n  \
-                 --verbose       stream every failure as it happens (default: report only)\n\n\
-                 `summary` reads a log written by `run --save` and groups the\n\
-                 failures by category, worst first. `dashboard` shows\n\
-                 saved results by suite.\n\n\
-                 A path may be a directory or a single test file. `run` writes a\n\
-                 timestamped JSON report and diffs it against the previous run of\n\
-                 the same runtime, naming regressions and newly-passing tests.\n"
-            );
+            eprintln!("{HELP}");
             std::process::exit(2)
         }
     }
@@ -154,7 +161,6 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
         failed: usize,
         timeout: usize,
         skipped: usize,
-        files: usize,
         /// Tests the in-flight log said it would run, when one is running.
         expected: usize,
         running: bool,
@@ -166,8 +172,8 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
     let mut rows: std::collections::BTreeMap<String, Row> = Default::default();
 
     // The suites are the directories under `tests/` — the same list that gives
-    // a never-run suite its row further down. Each has exactly ONE log,
-    // `saved/tests.<suite>.txt`, and the table reads that and nothing else.
+    // a never-run suite its row further down. When full Vybe suites are
+    // available, read only their canonical logs.
     //
     // Reading every `.txt` in the directory counted a test once per file it
     // appeared in, and that directory accumulates files that are not the
@@ -178,13 +184,25 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
     // run's number — and `done` ran past 100%, because `expected` came from the
     // one log still in flight while ok/fail came from both.
     let generic = project.protocol != project::Protocol::Vybe;
+    let test_root = project.tests.as_deref().unwrap_or(Path::new("tests"));
     let extracted = if generic {
         project.suites.keys().cloned().collect()
     } else {
-        suite_dirs()
+        suite_dirs(test_root)
     };
     let mut logs = std::collections::BTreeMap::new();
-    if generic {
+    if !generic {
+        for suite in &extracted {
+            let log = saved_log_path(results_dir, &test_root.join(suite));
+            if log.is_file() {
+                logs.insert(log, suite.clone());
+            }
+        }
+    }
+    // A fresh Vybe profile may contain only category runs. Display those
+    // targets separately until a full suite is saved. Never sum overlaps.
+    let per_target = logs.is_empty();
+    if per_target {
         // A generic driver can run unrelated targets, or a whole suite and a
         // subset in different invocations. Keep each log separate.
         for entry in std::fs::read_dir(&saved_dir).into_iter().flatten() {
@@ -194,14 +212,7 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
                     .find(|(_, path)| saved_log_path(results_dir, path) == log)
                     .map(|(alias, _)| alias.clone())
                     .unwrap_or_else(|| log.file_stem().unwrap().to_string_lossy().into_owned());
-                logs.insert(log, Some(suite));
-            }
-        }
-    } else {
-        for suite in &extracted {
-            let log = saved_dir.join(format!("tests.{suite}.txt"));
-            if log.is_file() {
-                logs.insert(log, None);
+                logs.insert(log, suite);
             }
         }
     }
@@ -237,25 +248,15 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
             .ok()
             .and_then(|t| now.duration_since(t).ok())
             .map(|d| d.as_secs());
-        // The log's NAME already carries its target, and that is the only way
-        // a log with no verdicts YET can appear at all: with `--suites`, the
-        // savers for later waves exist, hold a live PID and are empty for as
-        // long as the earlier waves take. Keyed off verdicts alone those suites
-        // vanished from the table and reappeared under "never saved" — advice
-        // to start a run that was already running.
-        let mut seen_langs: std::collections::BTreeSet<String> = Default::default();
-        if let Some(named) = suite.clone().or_else(|| lang_from_log(log)) {
-            seen_langs.insert(named);
-        }
+        // Create a row before the first verdict so queued suites stay visible.
+        let row = rows.entry(suite.clone()).or_default();
         for line in text.lines() {
             let Some(rest) = line.strip_prefix("test ") else {
                 continue;
             };
-            let Some((slug, verdict)) = rest.rsplit_once(" ... ") else {
+            let Some((_, verdict)) = rest.rsplit_once(" ... ") else {
                 continue;
             };
-            let lang = suite.clone().unwrap_or_else(|| slug.split('/').next().unwrap_or(slug).to_string());
-            let row = rows.entry(lang.clone()).or_default();
             match verdict {
                 "ok" => row.ok += 1,
                 "ignored" => row.skipped += 1,
@@ -263,28 +264,23 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
                 "FAILED" => row.failed += 1,
                 _ => continue,
             }
-            seen_langs.insert(lang);
         }
-        for lang in seen_langs {
-            let row = rows.entry(lang).or_default();
-            row.files += 1;
-            if !finished {
-                row.expected += announced;
-                if live {
-                    row.running = true;
-                } else {
-                    row.interrupted = true;
-                }
-            } else if orphaned {
-                // Finished writing but the marker survived — the process died
-                // between the last write and its own cleanup.
+        if !finished {
+            row.expected += announced;
+            if live {
+                row.running = true;
+            } else {
                 row.interrupted = true;
             }
-            row.age = match (row.age, age) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+        } else if orphaned {
+            // Finished writing but the marker survived — the process died
+            // between the last write and its own cleanup.
+            row.interrupted = true;
         }
+        row.age = match (row.age, age) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
 
     let completed = |r: &Row| r.ok + r.failed + r.timeout + r.skipped;
@@ -492,7 +488,7 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
     let stale = ordered.iter().filter(|(_, r)| r.interrupted).count();
     let bold_at = |t: String, w: usize| style::bold(&format!("{t:>w$}"));
     println!("{rule}");
-    if generic && logs.len() > 1 {
+    if per_target && logs.len() > 1 {
         println!("Saved targets may overlap. Percentages are per target.");
     } else {
         row!(
@@ -1101,24 +1097,15 @@ fn saved_log_path(results_dir: &Path, resolved: &Path) -> PathBuf {
 ///
 /// Named `extracted_suites` until the extractor was deleted; the name implied a
 /// build step that never existed here.
-fn suite_dirs() -> std::collections::BTreeSet<String> {
-    std::fs::read_dir("tests")
+fn suite_dirs(test_root: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(test_root)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|entry| entry.path().is_dir())
         .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.'))
         .collect()
-}
-
-/// `tests.php.txt` → `php`, `tests.php.arrays.txt` → `php`, `go.txt` → `go`.
-/// The saved name is the target with `/` → `.`, so the suite is the first
-/// component that is not the `tests` root.
-fn lang_from_log(log: &Path) -> Option<String> {
-    let stem = log.file_stem()?.to_str()?;
-    stem.split('.')
-        .find(|p| !p.is_empty() && *p != "tests")
-        .map(str::to_string)
 }
 
 /// `12s` / `4m` / `2h` — a raw second count is unreadable in a `watch` pane.
