@@ -1,15 +1,16 @@
-//! Per-case commands and ordered JSONL batches share the scheduler, process
+//! Per-case commands, JSONL batches and persistent workers share the scheduler, process
 //! supervision, journaling and reports with the persistent Vybe pool.
 use crate::model::{TestExecution, TestResult};
 use crate::project::{Project, Protocol};
 use crate::run::{self, Mode, Outcome};
 use crate::schedule::{Lease, Schedule};
 use rayon::prelude::*;
-use std::io::BufReader;
+use std::io::{self, BufReader, Write};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+use wait_timeout::ChildExt;
 
 type Note<'a> = dyn Fn(&TestExecution) + Sync + 'a;
 type Start<'a> = dyn Fn(&Path, u32) + Sync + 'a;
@@ -27,7 +28,13 @@ struct Session<'a> {
 // from diagnostics, and reject truncated output rather than parsing a prefix.
 const MAX_RECORD: usize = 16 * 1024 * 1024;
 
-fn decode(path: &Path, bytes: &[u8]) -> Result<(TestResult, String), String> {
+struct Reply {
+    result: TestResult,
+    message: String,
+    retire: bool,
+}
+
+fn decode(path: &Path, bytes: &[u8]) -> Result<Reply, String> {
     let row: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("invalid JSONL: {e}"))?;
     let actual = row["path"].as_str().ok_or("missing path in JSONL")?;
@@ -52,7 +59,11 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<(TestResult, String), String> {
     if result != TestResult::Pass {
         message.push(bytes);
     }
-    Ok((result, message.text().trim_end().to_owned()))
+    Ok(Reply {
+        result,
+        message: message.text().trim_end().to_owned(),
+        retire: matches!(status, "PANIC" | "CRASH" | "TIMEOUT"),
+    })
 }
 
 impl Session<'_> {
@@ -94,99 +105,248 @@ impl Session<'_> {
 
     fn batch(&self, leases: Vec<Lease>, results: &mut Vec<TestExecution>) {
         let files: Vec<_> = leases.iter().map(Lease::path).collect();
-        let mut cmd = self
+        let cmd = self
             .config
             .command_for(&self.config.command, &files, "{files}");
-        let mut child = match crate::safety::spawn(cmd.stdin(Stdio::null()).stdout(Stdio::piped()))
-        {
-            Ok(child) => child,
+        let mut driver = match Driver::spawn(cmd, false) {
+            Ok(driver) => driver,
             Err(error) => {
                 for lease in leases {
-                    (self.start)(lease.path(), 0);
-                    self.record(
-                        lease,
-                        Outcome {
-                            result: TestResult::Error,
-                            message: error.to_string(),
-                            duration_ms: 0,
-                        },
-                        results,
-                    );
+                    self.spawn_error(lease, &error, results);
                 }
                 return;
             }
         };
+        for lease in leases {
+            // Dropping unconsumed leases requeues just the unreported tail.
+            if !self.execute(&mut driver, lease, results) {
+                return;
+            }
+        }
+    }
+
+    fn spawn_error(&self, lease: Lease, error: &io::Error, results: &mut Vec<TestExecution>) {
+        (self.start)(lease.path(), 0);
+        self.record(
+            lease,
+            Outcome {
+                result: TestResult::Error,
+                message: format!("starting {}: {error}", self.config.command[0]),
+                duration_ms: 0,
+            },
+            results,
+        );
+    }
+
+    // One worker per scheduler thread. Never reserve a second test while a
+    // worker is busy. A crash therefore affects only the outstanding request.
+    fn worker(&self, schedule: &Arc<Schedule>, cold: bool, results: &mut Vec<TestExecution>) {
+        let mut current: Option<Driver> = None;
+        while let Some(lease) = schedule.lease() {
+            // A driver may have exited while its lane was idle.
+            if let Some(driver) = &mut current
+                && !matches!(driver.child.try_wait(), Ok(None))
+            {
+                current = None;
+            }
+            if current.is_none() {
+                let cmd = self
+                    .config
+                    .command_for(&self.config.command, &[], "{files}");
+                match Driver::spawn(cmd, true) {
+                    Ok(worker) => current = Some(worker),
+                    Err(error) => {
+                        self.spawn_error(lease, &error, results);
+                        continue;
+                    }
+                }
+            }
+            if !self.execute(current.as_mut().unwrap(), lease, results) {
+                current = None;
+            } else if cold {
+                current.take().unwrap().finish();
+            }
+        }
+        if let Some(driver) = current {
+            driver.finish();
+        }
+    }
+
+    fn execute(&self, driver: &mut Driver, lease: Lease, results: &mut Vec<TestExecution>) -> bool {
+        let start = Instant::now();
+        (self.start)(lease.path(), driver.child.id());
+        let reply = driver.exchange(lease.path(), start, self.timeout, self.slow);
+        let (result, message, keep) = match reply {
+            Ok(row) => (
+                row.result,
+                row.message,
+                driver.input.is_none() || !row.retire,
+            ),
+            Err((result, message)) => (result, message, false),
+        };
+        if !keep {
+            let _ = driver.child.kill();
+        }
+        self.record(
+            lease,
+            Outcome {
+                result,
+                message,
+                duration_ms: start.elapsed().as_millis(),
+            },
+            results,
+        );
+        keep
+    }
+}
+
+struct Driver {
+    child: crate::safety::Child,
+    input: Option<mpsc::SyncSender<Vec<u8>>>,
+    output: mpsc::Receiver<crate::output::OutputEvent>,
+    needs_ready: bool,
+}
+
+type Failure = (TestResult, String);
+
+impl Driver {
+    fn spawn(mut cmd: Command, persistent: bool) -> io::Result<Self> {
+        let stdin = if persistent {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
+        let mut child = crate::safety::spawn(cmd.stdin(stdin).stdout(Stdio::piped()))?;
         let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let (tx, rx) = mpsc::sync_channel(4);
-        std::thread::spawn(move || {
+        let (tx, output) = mpsc::sync_channel(4);
+        std::thread::Builder::new().spawn(move || {
             while let Ok(Some(chunk)) = crate::output::read_event(&mut reader) {
                 if tx.send(chunk).is_err() {
                     break;
                 }
             }
-        });
-        for lease in leases {
-            let start = Instant::now();
-            (self.start)(lease.path(), child.id());
-            let mut line = Vec::new();
-            let mut warned = false;
-            let row = loop {
-                let elapsed = start.elapsed();
-                if elapsed >= self.timeout {
-                    break Err((
-                        TestResult::Timeout,
-                        format!("timeout after {}s", self.timeout.as_secs()),
+        })?;
+        // A stalled worker must not block its supervisor on a full stdin pipe.
+        let input = if let Some(mut pipe) = child.stdin.take() {
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+            std::thread::Builder::new().spawn(move || {
+                for request in rx {
+                    if pipe.write_all(&request).and_then(|_| pipe.flush()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+            Some(tx)
+        } else {
+            None
+        };
+        Ok(Self {
+            child,
+            input,
+            output,
+            needs_ready: persistent,
+        })
+    }
+
+    fn exchange(
+        &mut self,
+        path: &Path,
+        start: Instant,
+        timeout: Duration,
+        slow: &Slow<'_>,
+    ) -> Result<Reply, Failure> {
+        if self.input.is_some() && !self.needs_ready {
+            self.send(path)?;
+        }
+        let mut line = Vec::new();
+        let mut warned = false;
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                let phase = if self.needs_ready {
+                    " waiting for READY"
+                } else {
+                    ""
+                };
+                return Err((
+                    TestResult::Timeout,
+                    format!("timeout after {}s{phase}", timeout.as_secs()),
+                ));
+            }
+            if !warned && elapsed >= crate::pool::SLOW_AFTER {
+                slow(path, elapsed.as_secs());
+                warned = true;
+            }
+            let limit = if warned {
+                timeout
+            } else {
+                timeout.min(crate::pool::SLOW_AFTER)
+            };
+            match self.output.recv_timeout(limit.saturating_sub(elapsed)) {
+                Ok(chunk) => {
+                    let max = if self.needs_ready {
+                        b"READY\r\n".len()
+                    } else {
+                        MAX_RECORD
+                    };
+                    if line.len() + chunk.bytes.len() > max {
+                        let msg = if self.needs_ready {
+                            "expected READY from worker"
+                        } else {
+                            "JSONL record too large"
+                        };
+                        return Err((TestResult::Error, msg.into()));
+                    }
+                    line.extend(chunk.bytes);
+                    if !chunk.end_of_line {
+                        continue;
+                    }
+                    if !self.needs_ready {
+                        return decode(path, &line).map_err(|e| (TestResult::Error, e));
+                    }
+                    if line != b"READY\n" && line != b"READY\r\n" {
+                        return Err((TestResult::Error, "expected READY from worker".into()));
+                    }
+                    self.needs_ready = false;
+                    line.clear();
+                    self.send(path)?;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err((
+                        TestResult::Error,
+                        self.child.memory_failure().unwrap_or_else(|| {
+                            if self.needs_ready {
+                                "worker exited before READY".into()
+                            } else {
+                                "worker exited before a complete JSONL result".into()
+                            }
+                        }),
                     ));
                 }
-                if !warned && elapsed >= crate::pool::SLOW_AFTER {
-                    (self.slow)(lease.path(), elapsed.as_secs());
-                    warned = true;
-                }
-                let wait = if warned {
-                    self.timeout
-                } else {
-                    self.timeout.min(crate::pool::SLOW_AFTER)
-                };
-                match rx.recv_timeout(wait.saturating_sub(elapsed)) {
-                    Ok(chunk) => {
-                        if line.len() + chunk.bytes.len() > MAX_RECORD {
-                            break Err((TestResult::Error, "JSONL record too large".into()));
-                        }
-                        line.extend(chunk.bytes);
-                        if chunk.end_of_line {
-                            break decode(lease.path(), &line).map_err(|e| (TestResult::Error, e));
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        break Err((
-                            TestResult::Error,
-                            child.memory_failure().unwrap_or_else(|| {
-                                "worker exited before a complete JSONL result".into()
-                            }),
-                        ));
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                }
-            };
-            let broken = row.is_err();
-            let (result, message) = row.unwrap_or_else(|e| e);
-            if broken {
-                let _ = child.kill();
-            }
-            self.record(
-                lease,
-                Outcome {
-                    result,
-                    message,
-                    duration_ms: start.elapsed().as_millis(),
-                },
-                results,
-            );
-            // Dropping unconsumed leases requeues just the unreported tail.
-            if broken {
-                return;
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
             }
         }
+    }
+
+    fn send(&self, path: &Path) -> Result<(), Failure> {
+        let mut bytes = path
+            .to_str()
+            .expect("validated worker path")
+            .as_bytes()
+            .to_vec();
+        bytes.push(b'\n');
+        self.input
+            .as_ref()
+            .unwrap()
+            .try_send(bytes)
+            .map_err(|_| (TestResult::Error, "worker input closed or blocked".into()))
+    }
+
+    fn finish(mut self) {
+        // EOF lets a cooperative driver exit cleanly. Child::drop still
+        // terminates the process group if it ignores shutdown.
+        self.input.take();
+        let _ = self.child.wait_timeout(Duration::from_millis(100));
     }
 }
 
@@ -221,6 +381,10 @@ pub fn run(
             .into_par_iter()
             .map(|_| {
                 let mut results = Vec::new();
+                if config.protocol == Protocol::Worker {
+                    session.worker(&schedule, cold, &mut results);
+                    return results;
+                }
                 while let Some(lease) = schedule.lease() {
                     if config.protocol == Protocol::Command {
                         let path = lease.path();

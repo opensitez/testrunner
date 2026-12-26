@@ -15,6 +15,7 @@ pub enum Protocol {
     Vybe,
     Command,
     Jsonl,
+    Worker,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -106,6 +107,12 @@ impl Project {
                     config.protocol
                 );
             }
+        }
+        if config.protocol == Protocol::Worker {
+            ensure!(
+                config.batch_size.is_none(),
+                "worker protocol takes one path at a time, remove batch_size"
+            );
         }
         if config.protocol == Protocol::Vybe {
             ensure!(

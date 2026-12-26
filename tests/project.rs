@@ -500,3 +500,141 @@ fn dashboard_shows_categories_until_a_full_vybe_suite_is_saved() {
     assert!(suites.contains("TOTAL"));
     assert_eq!(suites.matches("100.0%").count(), 2);
 }
+
+#[test]
+fn persistent_worker_reuses_process_across_suites_and_cold_isolates_cases() {
+    for cold in [false, true] {
+        let f = Fixture::new(json!({
+            "protocol":"worker", "jobs":1, "results":"out", "timeout":4,
+            "command":["sh","driver.sh"],"env":{"TOKEN":"ok"},
+            "discovery_command":["sh","-c","printf '%s\\n' \"$1/a b.html?q=/x#id\" \"$1/c.html\"","list","{target}"],
+            "suites":{"one":"pages","two":"other"}
+        }));
+        fs::write(
+            f.0.join("driver.sh"),
+            r#"test "$TOKEN" = ok && test "$#" = 0 || exit 2
+printf 'READY\r\n'
+while IFS= read -r file; do
+  echo "$$" >> pids
+  printf '{"path":"%s","result":"PASS"}\n' "$file"
+done
+echo shutdown >> stopped
+"#,
+        )
+        .unwrap();
+        let mut args = vec!["one", "two", "--suites", "1", "--json", "--save"];
+        if cold {
+            args.push("--cold");
+        }
+        let out = f.run(&args);
+        assert!(out.status.success(), "{out:?}");
+        let report = f.results();
+        assert_eq!(report["passed"], 4);
+        let pids = fs::read_to_string(f.0.join("pids")).unwrap();
+        assert_eq!(pids.lines().count(), 4);
+        let expected = if cold { 4 } else { 1 };
+        assert_eq!(
+            pids.lines().collect::<std::collections::HashSet<_>>().len(),
+            expected
+        );
+        assert_eq!(
+            fs::read_to_string(f.0.join("stopped"))
+                .unwrap()
+                .lines()
+                .count(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn worker_restarts_only_after_bad_responses_crashes_or_deadlines() {
+    let f = Fixture::new(json!({
+        "protocol":"worker","jobs":1,"results":"out","timeout":1,
+        "command":["sh","driver.sh"],"extensions":["test"]
+    }));
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        fs::write(f.0.join(format!("nested/{name}.test")), "").unwrap();
+    }
+    fs::write(
+        f.0.join("driver.sh"),
+        r#"echo READY
+while IFS= read -r file; do
+  echo "$$ $file" >> seen
+  result=PASS
+  case "$file" in
+    */a.test) result=FAIL;;
+    */c.test) echo invalid; continue;;
+    */d.test) exit 3;;
+    */e.test) sleep 10;;
+    */f.test) file=wrong;;
+    */g.test) result=PANIC;;
+  esac
+  printf '{"path":"%s","result":"%s"}\n' "$file" "$result"
+done
+"#,
+    )
+    .unwrap();
+    let out = f.run(&[".", "--json"]);
+    assert!(!out.status.success());
+    let report = f.results();
+    assert_eq!(report["passed"], 2, "{report}");
+    assert_eq!(report["errors"], 4, "{report}");
+    assert_eq!(report["timeouts"], 1);
+    let seen = fs::read_to_string(f.0.join("seen")).unwrap();
+    let pids: Vec<_> = seen.lines().map(|s| s.split_once(' ').unwrap().0).collect();
+    assert_eq!(pids.len(), 8);
+    assert_eq!(pids[0], pids[1]);
+    assert_eq!(pids[1], pids[2]);
+    assert!(pids[2..].windows(2).all(|pair| pair[0] != pair[1]));
+}
+
+#[test]
+fn worker_startup_is_timed_and_rejects_unexpected_banners() {
+    let f = Fixture::new(json!({
+        "protocol":"worker","jobs":1,"results":"out","timeout":1,
+        "command":["sh","driver.sh"]
+    }));
+    for name in ["a", "b", "c"] {
+        fs::write(f.0.join("nested").join(name), "").unwrap();
+    }
+    fs::write(
+        f.0.join("driver.sh"),
+        r#"if test ! -e boot; then touch boot; sleep 10; fi
+if test ! -e banner; then touch banner; echo bogus; exit 1; fi
+echo READY
+IFS= read -r file
+printf '{"path":"%s","result":"PASS"}\n' "$file"
+"#,
+    )
+    .unwrap();
+    let out = f.run(&[".", "--json"]);
+    assert!(!out.status.success());
+    let report = f.results();
+    assert_eq!(report["timeouts"], 1);
+    assert_eq!(report["errors"], 1);
+    assert_eq!(report["passed"], 1);
+    assert!(
+        report["executions"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("READY")
+    );
+}
+
+#[test]
+fn worker_rejects_batch_arguments_and_multiline_requests_before_dispatch() {
+    let f = Fixture::new(json!({
+        "protocol":"worker","command":["unused","{files}"]
+    }));
+    let invalid = f.run(&[".", "--list"]);
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid command placeholder"));
+    fs::write(
+        f.0.join("testrunner.json"),
+        r#"{"protocol":"worker","command":["unused"]}"#,
+    )
+    .unwrap();
+    fs::write(f.0.join("nested/two\nlines"), "").unwrap();
+    let invalid = f.run(&[".", "--list"]);
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid worker path"));
+}

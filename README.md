@@ -82,6 +82,8 @@ the driver receives the discovered paths unchanged.
   for diagnostics. A crash, timeout or malformed response marks the current
   case and requeues the unanswered tail. A reported failure keeps the batch
   running. IDs include parent directories, extension, query and fragment.
+* `worker` keeps one process per active job and sends one path at a time
+  through stdin. See [persistent workers](#persistent-workers).
 * `vybe` takes only the executable in `command` and uses the existing persistent
   worker protocol. Use `--runtime "go run"` for an external runtime or
   `--vybex PATH` to select a specific build.
@@ -89,6 +91,38 @@ the driver receives the discovered paths unchanged.
 CLI settings such as `-j`, `--timeout` (seconds), `--memory-limit-mb`,
 `--tests` and `--results` override project defaults. Use `--save` for text logs,
 `summary` and `dashboard`, or `--json` for timestamped reports and comparisons.
+
+## Persistent workers
+
+Use `worker` for a driver that can handle multiple independent tests in a
+single process. The command receives its literal arguments. Omit file
+placeholders and `batch_size`. A project can configure this as a profile
+over a batch driver by setting `batch_size` to `null`.
+
+```json
+{
+  "protocol": "worker",
+  "command": ["target/release/wcdriver", "--worker", "--xml", "--wpt-root", "data/wpt/wpt", "--fail-on-error"],
+  "discovery_command": ["target/release/wcdriver", "run", "--list", "--xml", "{target}"],
+  "tests": "data/wpt/wpt",
+  "jobs": 4,
+  "timeout": 60
+}
+```
+
+1. Initialize the driver and flush the line `READY` on stdout.
+2. Read one UTF-8 path from stdin. Lines end in LF, optionally preceded by CR.
+   A path must be nonempty, at most 1 MiB and contain no CR, LF or NUL.
+3. Execute the test in isolation. Flush one line of JSON to stdout using
+   the same result format as `jsonl`. For example, a request for `spec/a.html`
+   can return `{"path":"spec/a.html","result":"PASS"}`. Log to stderr.
+4. Repeat from step 2 until EOF. Exit promptly when stdin closes.
+
+The first test's deadline includes waiting for readiness. Each subsequent
+test gets its own deadline. A failing assertion keeps the process alive.
+Timeouts, crashes, panics, broken pipes and invalid responses retire the
+worker. The next case gets a replacement. A case is never retried after
+dispatch. Use `--cold` for one process per test with the same protocol.
 
 ## Decode another application's results
 

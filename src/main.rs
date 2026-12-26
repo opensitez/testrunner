@@ -860,6 +860,13 @@ fn cmd_run(args: &[String]) -> Result<()> {
         }
     }
     files.sort();
+    if config.protocol == project::Protocol::Worker {
+        for file in &files {
+            anyhow::ensure!(file.to_str().is_some_and(|s| !s.is_empty()
+                && s.len() <= 1024 * 1024 && !s.contains(['\r', '\n', '\0'])),
+                "invalid worker path (expected one UTF-8 line up to 1 MiB): {file:?}");
+        }
+    }
     anyhow::ensure!(!files.is_empty(), "no test files found");
 
     if args.iter().any(|arg| arg == "--list") {
@@ -900,7 +907,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
         },
         if runtime.is_some() || cold || config.protocol == project::Protocol::Command {
             "cold"
-        } else if generic {
+        } else if config.protocol == project::Protocol::Jsonl {
             "batch"
         } else {
             "warm"
