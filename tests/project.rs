@@ -478,7 +478,7 @@ fn installation_can_be_identified_without_loading_project_settings() {
 #[test]
 fn dashboard_shows_categories_until_a_full_directory_suite_is_saved() {
     let f = Fixture::new(json!({
-        "protocol":"worker", "command":["driver"], "directory_suites":true, "tests":"cases", "results":"out"
+        "protocol":"ready", "command":["driver"], "directory_suites":true, "tests":"cases", "results":"out"
     }));
     fs::create_dir_all(f.0.join("cases/go")).unwrap();
     let saved = f.0.join("out/saved");
@@ -510,7 +510,7 @@ fn dashboard_shows_categories_until_a_full_directory_suite_is_saved() {
 fn persistent_worker_reuses_process_across_suites_and_cold_isolates_cases() {
     for cold in [false, true] {
         let f = Fixture::new(json!({
-            "protocol":"worker", "jobs":1, "results":"out", "timeout":4,
+            "protocol":"ready", "jobs":1, "results":"out", "timeout":4,
             "command":["sh","driver.sh"],"env":{"TOKEN":"ok"},
             "discovery_command":["sh","-c","printf '%s\\n' \"$1/a b.html?q=/x#id\" \"$1/c.html\"","list","{target}"],
             "suites":{"one":"pages","two":"other"}
@@ -555,7 +555,7 @@ echo shutdown >> stopped
 #[test]
 fn worker_restarts_only_after_bad_responses_crashes_or_deadlines() {
     let f = Fixture::new(json!({
-        "protocol":"worker","jobs":1,"results":"out","timeout":1,
+        "protocol":"ready","jobs":1,"results":"out","timeout":1,
         "command":["sh","driver.sh"],"extensions":["test"]
     }));
     for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
@@ -597,7 +597,7 @@ done
 #[test]
 fn worker_startup_is_timed_and_rejects_unexpected_banners() {
     let f = Fixture::new(json!({
-        "protocol":"worker","jobs":1,"results":"out","timeout":1,
+        "protocol":"ready","jobs":1,"results":"out","timeout":1,
         "command":["sh","driver.sh"]
     }));
     for name in ["a", "b", "c"] {
@@ -630,13 +630,13 @@ printf '{"path":"%s","result":"PASS"}\n' "$file"
 #[test]
 fn worker_rejects_batch_arguments_and_multiline_requests_before_dispatch() {
     let f = Fixture::new(json!({
-        "protocol":"worker","command":["unused","{files}"]
+        "protocol":"ready","command":["unused","{files}"]
     }));
     let invalid = f.run(&[".", "--list"]);
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid command placeholder"));
     fs::write(
         f.0.join("testrunner.json"),
-        r#"{"protocol":"worker","command":["unused"]}"#,
+        r#"{"protocol":"ready","command":["unused"]}"#,
     )
     .unwrap();
     fs::write(f.0.join("nested/two\nlines"), "").unwrap();

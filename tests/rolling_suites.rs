@@ -213,7 +213,7 @@ done
     std::fs::write(
         fixture.directory.join("testrunner.json"),
         serde_json::json!({
-            "protocol":"worker","worker_spares":2,"command":[helper,"--worker"]
+            "protocol":"ready","worker_spares":2,"command":[helper,"--worker"]
         })
         .to_string(),
     )

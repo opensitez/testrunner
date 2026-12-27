@@ -87,7 +87,7 @@ fn invalid_options_fail_before_hooks() {
         ["--shard", "4/3"],
         ["--timeout", "0"],
         ["--suites", "0"],
-        ["--protocol", "worker"],
+        ["--protocol", "ready"],
         ["--vybex", "exe"],
     ] {
         p.call(&["run", "cases", pair[0], pair[1]], 1);
@@ -222,7 +222,7 @@ done"#,
         "--runtime",
         "sh worker.sh",
         "--protocol",
-        "worker",
+        "ready",
         "-j",
         "1",
     ]);
@@ -358,4 +358,286 @@ fn benchmark_does_not_reward_a_broken_worker() {
     let metrics: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(metrics["speedup"].is_null());
     assert_eq!(metrics["healthy"], false);
+}
+
+#[test]
+fn bazel_worker_preserves_ready_verdicts_and_retires_between_cases() {
+    let p = Project::new();
+    p.write("cases/1 a", "");
+    p.write("cases/2", "");
+    p.write("cases/3", "");
+    p.write(
+        "driver.py",
+        r#"
+import json, sys
+assert sys.argv[1:] == ['--persistent_worker']
+def reply(code, output):
+    print(json.dumps(dict(requestId=0, exitCode=code, output=output)), flush=True)
+def read(line):
+    r = json.loads(line)
+    assert r['requestId'] == 0 and r['inputs'] == []
+    return r['arguments']
+assert read(input()) == ['--testrunner', 'ready']
+with open('boots','a') as f: print('boot',file=f)
+reply(0,'READY')
+for line in sys.stdin:
+    path, = read(line)
+    name = path.split('/')[-1]
+    if name == '2':
+        reply(0,json.dumps(dict(path=path, result='SKIP', retire=True)))
+    else:
+        reply(0,json.dumps(dict(path=path, result='PASS')))
+"#,
+    );
+    p.config(
+        json!({"protocol":"bazel","bazel_format":"json","bazel_ready":true,
+        "command":["python3","driver.py","--persistent_worker"], "jobs":1,"results":"out"}),
+    );
+    p.text(&["run", "cases", "--json"]);
+    let report: Value = serde_json::from_slice(&fs::read(p.report("out")).unwrap()).unwrap();
+    assert_eq!(report["protocol"], "bazel");
+    assert_eq!(report["executions"][1]["result"], "skip");
+    assert_eq!(
+        fs::read_to_string(p.0.join("boots"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let bench: Value =
+        serde_json::from_str(&p.text(&["bench", "cases", "--repeat", "1", "--json"])).unwrap();
+    for sample in bench["samples"].as_array().unwrap() {
+        assert!(sample["mean_ready_ms"].is_number());
+        assert_eq!(
+            sample["processes"],
+            if sample["mode"] == "warm" { 2 } else { 3 }
+        );
+    }
+}
+
+#[test]
+fn bazel_args_expand_each_request_without_changing_the_probe_or_runtime_override() {
+    let p = Project::new();
+    p.write("cases/a b.dart", "");
+    p.write(
+        "worker.py",
+        r#"
+import json, sys
+def request():
+    return json.loads(input())['arguments']
+if '--configured' in sys.argv:
+    assert request() == ['--testrunner', 'ready']
+    print(json.dumps(dict(output='READY')), flush=True)
+    assert request() == ['--source', 'cases/a b.dart', '--output=cases/a b.dart.dill']
+else:
+    assert request() == ['cases/a b.dart']
+print('{}', flush=True)
+"#,
+    );
+    p.config(json!({
+        "protocol":"bazel", "bazel_format":"json", "bazel_ready":true,
+        "command":["python3","worker.py","--configured"],
+        "bazel_args":["--source","{file}","--output={file}.dill"]
+    }));
+    p.text(&["run", "cases"]);
+    p.text(&[
+        "run",
+        "cases",
+        "--runtime",
+        "python3 worker.py --persistent_worker --worker_protocol=json",
+    ]);
+}
+
+#[test]
+fn bazel_args_require_a_case_and_the_bazel_protocol() {
+    let p = Project::new();
+    for (protocol, args) in [
+        ("command", vec!["{file}"]),
+        ("bazel", vec!["--source"]),
+        ("bazel", vec!["{file}", "{files}"]),
+    ] {
+        p.config(json!({"protocol":protocol, "command":["unused"], "bazel_args":args}));
+        let out = p.call(&["run", "cases"], 1);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("bazel_args"));
+    }
+}
+
+#[test]
+fn bazel_runtime_inference_does_not_probe_unrelated_workers() {
+    let p = Project::new();
+    p.write("cases/a", "");
+    p.write(
+        "driver.py",
+        r#"
+import json,sys
+for line in sys.stdin:
+    r = json.loads(line)
+    assert len(r['arguments']) == 1 and r['arguments'][0].endswith('a')
+    print('{"output":"compiled"}',flush=True)
+"#,
+    );
+    assert!(
+        p.text(&[
+            "run",
+            "cases",
+            "--runtime",
+            "python3 driver.py --persistent_worker --worker_protocol=json"
+        ])
+        .contains("1 ok")
+    );
+    p.text(&["init", "--", "python3", "driver.py", "--persistent_worker"]);
+    let config: Value =
+        serde_json::from_slice(&fs::read(p.0.join("testrunner.json")).unwrap()).unwrap();
+    assert_eq!(config["protocol"], "bazel");
+}
+
+#[test]
+fn singleplex_worker_does_not_inherit_an_outer_pool_size() {
+    let p = Project::new();
+    p.write("cases/a", "");
+    p.write(
+        "peer.py",
+        r#"
+import json, os
+assert int(os.environ.get('TESTRUNNER_WORKER_CONCURRENCY', 1)) == 1
+print('READY', flush=True)
+print(json.dumps(dict(path=input(), result='PASS')), flush=True)
+"#,
+    );
+    p.config(json!({"protocol":"ready","command":["python3","peer.py"],
+        "worker_concurrency":2,"worker_spares":0,"jobs":1,"timeout":5}));
+    let out = Command::new(env!("CARGO_BIN_EXE_testrunner"))
+        .env("TESTRUNNER_WORKER_CONCURRENCY", "4")
+        .args(["run", "cases", "--worker-concurrency", "1"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 ok"));
+}
+
+#[test]
+fn multiplex_refills_slots_while_an_older_request_is_pending() {
+    for protocol in ["ready", "bazel"] {
+        let p = Project::new();
+        for case in ["1 a", "2", "3"] {
+            p.write(&format!("cases/{case}"), "");
+        }
+        p.write(
+            "peer.py",
+            r#"
+import json, os, sys
+assert os.environ["TESTRUNNER_WORKER_CONCURRENCY"] == "2"
+ready = sys.argv[1] == 'ready'
+ids = set()
+def read():
+    r = json.loads(input())
+    n = r["requestId"]
+    assert n > 0 and n not in ids
+    ids.add(n)
+    return r
+def reply(r, fail=False):
+    if ready:
+        row = dict(path=r['path'], requestId=r["requestId"], result="FAIL" if fail else "PASS")
+    else:
+        path, = r['arguments']
+        assert path.startswith('--input=cases/')
+        row = dict(requestId=r["requestId"], exitCode=int(fail), output=path)
+    print(json.dumps(row), flush=True)
+if ready:
+    print("READY 2", flush=True)
+else:
+    probe = read()
+    assert probe["arguments"] == ["--testrunner","ready"]
+    print(json.dumps(dict(requestId=probe['requestId'], output="READY")), flush=True)
+first, second = read(), read()
+reply(second, True)
+third = read()
+reply(third)
+reply(first)
+"#,
+        );
+        let mut cfg = json!({"protocol":protocol,"command":["python3","peer.py",protocol],
+            "jobs":1,"results":"out","timeout":4});
+        if protocol == "bazel" {
+            cfg["bazel_ready"] = json!(true);
+            cfg["bazel_format"] = json!("json");
+            cfg["bazel_args"] = json!(["--input={file}"]);
+        }
+        p.config(cfg);
+        p.call(
+            &[
+                "run",
+                "cases",
+                "--worker-concurrency",
+                "2",
+                "--json",
+                "--save",
+            ],
+            1,
+        );
+        let report: Value = serde_json::from_slice(&fs::read(p.report("out")).unwrap()).unwrap();
+        assert_eq!(report["passed"], 2, "{report}");
+        assert_eq!(report["failed"], 1);
+        let rows = report["executions"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r["path"] == "cases/2" && r["result"] == "fail")
+        );
+    }
+}
+
+#[test]
+fn multiplex_rejects_bad_ids_and_accounts_for_interrupted_jobs() {
+    for mode in ["unknown", "retire", "timeout", "eof", "old", "wrong_path"] {
+        let p = Project::new();
+        p.write("cases/a", "");
+        p.write("cases/b", "");
+        p.write(
+            "peer.py",
+            r#"
+import json,sys,time
+mode=sys.argv[1]
+print('READY' if mode=='old' else 'READY 2',flush=True)
+a,b=json.loads(input()),json.loads(input())
+if mode=='eof':sys.exit(0)
+if mode=='wrong_path':a['path']=b['path']
+if mode=='unknown':a['requestId']=999
+print(json.dumps(dict(a,result='PASS',retire=mode=='retire')),flush=True)
+if mode=='timeout':time.sleep(20)
+"#,
+        );
+        p.config(
+            json!({"protocol":"ready","command":["python3","peer.py",mode],
+          "jobs":1,"results":"out","worker_concurrency":2,"timeout":1}),
+        );
+        p.call(&["run", "cases", "--json"], 1);
+        let report: Value = serde_json::from_slice(&fs::read(p.report("out")).unwrap()).unwrap();
+        assert_eq!(report["total"], 2, "{report}");
+        assert_eq!(
+            report["passed"],
+            i32::from(matches!(mode, "retire" | "timeout")),
+            "{report}"
+        );
+        if mode == "timeout" {
+            assert_eq!(report["timeouts"], 1, "{report}");
+        } else {
+            assert_eq!(
+                report["errors"],
+                if mode == "retire" { 1 } else { 2 },
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn multiplex_limits_and_command_mode_are_checked_before_startup() {
+    let p = Project::new();
+    p.write("cases/a", "");
+    for (protocol, width) in [("ready", 0), ("bazel", 65), ("command", 2), ("jsonl", 2)] {
+        p.config(json!({"protocol":protocol,"worker_concurrency":width,"command":["unused"]}));
+        let out = p.call(&["plan", "cases"], 1);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("worker_concurrency"));
+    }
 }
