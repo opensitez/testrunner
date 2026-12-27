@@ -2,6 +2,7 @@
 name = "testrunner"
 version = "0.4.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
 
 description = "Configurable test scheduling, process supervision and regression reports"
 readme = "README.md"
