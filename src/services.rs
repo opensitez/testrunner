@@ -7,7 +7,13 @@ use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+mod actions;
+pub(crate) mod cache;
+mod graph;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 use wait_timeout::ChildExt;
@@ -18,15 +24,15 @@ const POLL: Duration = Duration::from_millis(50);
 #[serde(deny_unknown_fields)]
 pub struct Service {
     pub name: String,
-    command: Vec<String>,
-    ready: Ready,
+    pub command: Vec<String>,
+    pub ready: Ready,
     #[serde(default = "default_timeout")]
-    timeout: u64,
+    pub timeout: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum Ready {
+pub enum Ready {
     Stdout {
         stdout: String,
     },
@@ -70,7 +76,12 @@ pub fn validate(config: &Project) -> Result<()> {
             "setup and teardown require command arrays"
         );
     }
-    for service in &config.services {
+    let rule_services: Vec<_> = config
+        .rules
+        .iter()
+        .filter_map(|(name, rule)| rule.service(name))
+        .collect();
+    for service in config.services.iter().chain(&rule_services) {
         let name = &service.name;
         ensure!(
             !name.is_empty()
@@ -105,9 +116,17 @@ fn command(config: &Project, argv: &[String]) -> Command {
     cmd
 }
 
-fn hook(config: &Project, argv: &[String], timeout: Duration) -> Result<()> {
+fn hook(config: &Project, argv: &[String], timeout: Duration, stop: &AtomicBool) -> Result<()> {
     let mut child = safety::spawn(command(config, argv).stdout(Stdio::from(std::io::stderr())))?;
-    let status = child.wait_timeout(timeout)?.context("hook timed out")?;
+    let start = Instant::now();
+    let status = loop {
+        ensure!(!stop.load(Ordering::Acquire), "cancelled");
+        let left = timeout.saturating_sub(start.elapsed());
+        ensure!(!left.is_zero(), "hook timed out");
+        if let Some(status) = child.wait_timeout(left.min(POLL))? {
+            break status;
+        }
+    };
     ensure!(status.success(), "hook exited with {status}");
     Ok(())
 }
@@ -161,7 +180,7 @@ impl Running {
     }
 }
 
-fn launch(config: &Project, spec: &Service, dir: &Path) -> Result<Running> {
+fn launch(config: &Project, spec: &Service, dir: &Path, stop: &AtomicBool) -> Result<Running> {
     let start = Instant::now();
     let deadline = Duration::from_secs(spec.timeout);
     let name = &spec.name;
@@ -213,6 +232,7 @@ fn launch(config: &Project, spec: &Service, dir: &Path) -> Result<Running> {
         log,
     };
     loop {
+        ensure!(!stop.load(Ordering::Acquire), "cancelled");
         running.check()?;
         let budget = deadline
             .saturating_sub(start.elapsed())
@@ -283,25 +303,33 @@ pub fn with_services<T>(
     config: &Project,
     results: &Path,
     list: bool,
+    rules: &[&str],
     run: impl FnOnce(&mut Services) -> Result<T>,
 ) -> Result<T> {
     let mut services = Services::default();
-    if list || (config.setup.is_empty() && config.services.is_empty() && config.teardown.is_empty())
+    if list
+        || (rules.is_empty()
+            && config.setup.is_empty()
+            && config.services.is_empty()
+            && config.teardown.is_empty())
     {
         return run(&mut services);
     }
+    let stop = AtomicBool::new(false);
     let timeout = Duration::from_secs(config.timeout.unwrap_or(60));
     let result = (|| {
         for argv in &config.setup {
-            hook(config, argv, timeout).with_context(|| format!("setup failed: {}", argv[0]))?;
+            hook(config, argv, timeout, &stop)
+                .with_context(|| format!("setup failed: {}", argv[0]))?;
         }
+        graph::run(config, results, rules, &mut services)?;
         if !config.services.is_empty() {
             fs::create_dir_all(results)?;
         }
         for spec in &config.services {
             services.check()?;
             services.0.push(
-                launch(config, spec, results)
+                launch(config, spec, results, &stop)
                     .with_context(|| format!("starting service {}", spec.name))?,
             );
         }
@@ -320,8 +348,8 @@ pub fn with_services<T>(
     }
     let mut result = result;
     for argv in &config.teardown {
-        if let Err(error) =
-            hook(config, argv, timeout).with_context(|| format!("teardown failed: {}", argv[0]))
+        if let Err(error) = hook(config, argv, timeout, &stop)
+            .with_context(|| format!("teardown failed: {}", argv[0]))
         {
             if result.is_ok() {
                 result = Err(error);

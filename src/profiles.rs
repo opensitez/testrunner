@@ -53,6 +53,21 @@ pub fn parse(args: &[String], bytes: &[u8]) -> Result<Project> {
             base.insert("results".into(), serde_json::to_value(dir)?);
         }
     }
+    if let Some(rules) = base.get_mut("rules") {
+        crate::rules::expand::select(rules, std::env::consts::OS, std::env::consts::ARCH)?;
+    }
+    // A rules-only project can be built independently or supplied a driver
+    // on the command line. Keep rejecting half-specified driver configs.
+    if base
+        .get("rules")
+        .and_then(Value::as_object)
+        .is_some_and(|r| !r.is_empty())
+        && !base.contains_key("command")
+        && !base.contains_key("protocol")
+    {
+        base.insert("protocol".into(), Value::String("command".into()));
+        base.insert("command".into(), Value::Array(vec![]));
+    }
     Ok(serde_json::from_value(document)?)
 }
 

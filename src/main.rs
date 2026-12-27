@@ -18,6 +18,7 @@ mod report;
 mod reporter;
 mod reporting;
 mod result_adapter;
+mod rules;
 mod run;
 mod safety;
 mod schedule;
@@ -34,6 +35,8 @@ testrunner — run a project's tests with its configured driver
 
 Usage:
   testrunner init [--protocol NAME] [--tests DIR] [-- PROGRAM ARG...]
+  testrunner build <rules...> [-j N] [--rule-jobs N] [--explain] [--rebuild] [--list] [--profile NAME]
+  testrunner clean [rules...] [--list] [--profile NAME]
   testrunner plan <targets...> [options]
   testrunner run <targets...> [options]
   testrunner bench <targets...> [--repeat N] [--json]
@@ -57,6 +60,9 @@ Run options:
   --tap FILE          stream TAP 13 results to a file or - for stdout
   --result-format FMT read command verdicts from exit codes or TAP (exit, tap)
   --junit FILE        write a JUnit XML report
+  --rule-jobs N       maximum parallel prerequisites (defaults to -j)
+  --explain           show why a rule runs or is reused
+  --rebuild           ignore cached rule results for build, run or bench
   --list              print discovered tests without running them
   --runtime CMD       override the driver or run without a config
   --worker-concurrency N  requests per persistent process (1..64, default 1)
@@ -86,17 +92,31 @@ fn main() -> Result<()> {
     if matches!(command, Some("help" | "-h" | "--help"))
         || (matches!(
             command,
-            Some("run" | "summary" | "dashboard" | "init" | "compare" | "plan" | "bench")
+            Some(
+                "build"
+                    | "clean"
+                    | "run"
+                    | "summary"
+                    | "dashboard"
+                    | "init"
+                    | "compare"
+                    | "plan"
+                    | "bench"
+            )
         ) && matches!(args.get(1).map(String::as_str), Some("-h" | "--help")))
     {
         println!("{HELP}");
         return Ok(());
     }
-    if let Some(cmd @ ("run" | "plan" | "bench" | "summary" | "dashboard")) = command {
+    if let Some(cmd @ ("build" | "clean" | "run" | "plan" | "bench" | "summary" | "dashboard")) =
+        command
+    {
         cli::validate(cmd, &args[1..])?;
     }
     match command {
         Some(cmd @ ("run" | "plan" | "bench")) => cmd_run(cmd, &args[1..]),
+        Some("clean") => rules::clean(&args[1..]),
+        Some("build") => rules::build(&args[1..]),
         Some("init") => cli::init(&args[1..]),
         Some("compare") => export::compare(&args[1..]),
         Some("summary") => cmd_summary(&args[1..]),
@@ -133,6 +153,8 @@ fn positionals(args: &[String]) -> Vec<&String> {
                     | "--save"
                     | "--durable-journal"
                     | "--list"
+                    | "--rebuild"
+                    | "--explain"
                     | "--failed"
             );
             continue;
@@ -246,7 +268,7 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
                 let suite = project
                     .suites
                     .iter()
-                    .find(|(_, path)| saved_log_path(results_dir, path) == log)
+                    .find(|(_, suite)| saved_log_path(results_dir, suite.path()) == log)
                     .map(|(alias, _)| alias.clone())
                     .unwrap_or_else(|| log.file_stem().unwrap().to_string_lossy().into_owned());
                 logs.insert(log, suite);
@@ -813,6 +835,7 @@ fn cmd_run(action: &str, args: &[String]) -> Result<()> {
         config.bazel_format = None;
         config.bazel_args = None;
         config.worker_concurrency = None;
+        config.worker_cancellation = false;
         if protocol == "ready" || protocol == "bazel" {
             anyhow::ensure!(
                 !command.iter().any(|arg| arg == "{file}"),
@@ -838,7 +861,7 @@ fn cmd_run(action: &str, args: &[String]) -> Result<()> {
     config.check_worker_width()?;
     anyhow::ensure!(
         !config.command.is_empty(),
-        "no testrunner.json found. Specify --runtime PROGRAM (e.g. testrunner run tests --runtime python3), use --config FILE or run testrunner init"
+        "no test driver configured. Specify --runtime PROGRAM (e.g. testrunner run tests --runtime python3), use --config FILE or run testrunner init"
     );
     if let Some(ext) = flag(args, "--ext") {
         anyhow::ensure!(
@@ -899,18 +922,24 @@ fn cmd_run(action: &str, args: &[String]) -> Result<()> {
             "bench requires a worker or jsonl driver with process reuse"
         );
     }
-    let passed = services::with_services(&config, &results_dir, list, |services| {
-        run_selected(
-            action,
-            args,
-            &config,
-            services,
-            &results_dir,
-            &root,
-            &targets,
-            suites_at_once,
-        )
-    })?;
+    let prerequisites = rules::selected(&config, &targets)?;
+    if action == "plan" {
+        rules::describe(&config, &prerequisites);
+    }
+    let passed =
+        services::with_services(&config, &results_dir, list, &prerequisites, |services| {
+            run_selected(
+                action,
+                args,
+                &config,
+                services,
+                &results_dir,
+                &root,
+                &targets,
+                &prerequisites,
+                suites_at_once,
+            )
+        })?;
     if !passed {
         std::process::exit(1);
     }
@@ -925,6 +954,7 @@ fn run_selected(
     results_dir: &Path,
     root: &Path,
     targets: &[&String],
+    prerequisites: &[&str],
     suites_at_once: usize,
 ) -> Result<bool> {
     let verbose = args.iter().any(|a| a == "--verbose");
@@ -965,10 +995,11 @@ fn run_selected(
         owner,
     } = inventory::Inventory::select(config, args, targets, root, services, timeout, &under)?;
     if action == "plan" {
-        let names = config
-            .services
+        let names = prerequisites
             .iter()
-            .map(|s| s.name.as_str())
+            .copied()
+            .filter(|name| config.rules[*name].is_service())
+            .chain(config.services.iter().map(|s| s.name.as_str()))
             .collect::<Vec<_>>();
         println!(
             "Config: {}",

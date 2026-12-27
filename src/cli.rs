@@ -35,6 +35,10 @@ pub fn validate(command: &str, args: &[String]) -> Result<()> {
             | "--shard"
             | "--worker-concurrency"
                 if execution => {}
+            "-j" if command == "build" => {}
+            "--rule-jobs" if execution || command == "build" => {}
+            "--explain" | "--rebuild" if matches!(command, "build" | "run" | "bench") => continue,
+            "--list" if matches!(command, "build" | "clean") => continue,
             "--failed" if execution => continue,
             "--write-manifest" if execution => {}
             "--repeat" if command == "bench" => {}
@@ -56,6 +60,7 @@ pub fn validate(command: &str, args: &[String]) -> Result<()> {
             .with_context(|| format!("{key} requires a value"))?;
         match key {
             "-j"
+            | "--rule-jobs"
             | "--worker-concurrency"
             | "--suites"
             | "--repeat"

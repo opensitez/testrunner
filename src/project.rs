@@ -64,7 +64,11 @@ pub struct Project {
     #[serde(default)]
     pub tests: Option<PathBuf>,
     #[serde(default)]
-    pub suites: BTreeMap<String, PathBuf>,
+    pub suites: BTreeMap<String, crate::rules::Suite>,
+    #[serde(default)]
+    pub rules: BTreeMap<String, crate::rules::Rule>,
+    #[serde(default)]
+    pub deps: Vec<String>,
     #[serde(default)]
     pub extensions: Vec<String>,
     #[serde(default)]
@@ -85,10 +89,17 @@ pub struct Project {
     pub batch_size: Option<usize>,
     #[serde(default)]
     pub jobs: Option<usize>,
+    pub rule_jobs: Option<usize>,
+    #[serde(skip)]
+    pub rebuild: bool,
+    #[serde(skip)]
+    pub explain: bool,
     #[serde(default)]
     pub worker_spares: usize,
     #[serde(default)]
     pub worker_concurrency: Option<usize>,
+    #[serde(default)]
+    pub worker_cancellation: bool,
     #[serde(default)]
     pub bazel_ready: bool,
     #[serde(default)]
@@ -139,6 +150,10 @@ impl Project {
     }
 
     pub fn load(args: &[String]) -> Result<Self> {
+        Self::load_rules(args, false)
+    }
+
+    pub fn load_rules(args: &[String], cleaning: bool) -> Result<Self> {
         let explicit = crate::flag(args, "--config");
         ensure!(
             explicit.is_some() || !args.iter().any(|a| a == "--config"),
@@ -171,7 +186,10 @@ impl Project {
         )
         .with_context(|| format!("parsing {}", path.display()))?;
         ensure!(
-            config.command.first().is_some_and(|s| !s.is_empty()),
+            config.command.first().is_some_and(|s| !s.is_empty())
+                || (config.command.is_empty()
+                    && !config.rules.is_empty()
+                    && config.protocol == Protocol::Command),
             "command requires a program"
         );
         ensure!(
@@ -209,6 +227,10 @@ impl Project {
             );
         }
         config.check_worker_width()?;
+        ensure!(
+            !config.worker_cancellation || config.protocol.persistent(),
+            "worker_cancellation requires a ready or bazel worker"
+        );
         if config.protocol.persistent() {
             ensure!(
                 config.batch_size.is_none(),
@@ -251,14 +273,27 @@ impl Project {
             config.discovery_timeout != Some(0),
             "discovery_timeout must be positive"
         );
-        crate::services::validate(&config)?;
+        ensure!(config.rule_jobs != Some(0), "rule_jobs must be positive");
+        config.rule_jobs = crate::flag(args, "--rule-jobs")
+            .and_then(|s| s.parse().ok())
+            .or(config.rule_jobs)
+            .or_else(|| crate::flag(args, "-j").and_then(|s| s.parse().ok()))
+            .or(config.jobs);
+        config.rebuild = args.iter().any(|a| a == "--rebuild");
+        let project_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        config.explain = args.iter().any(|a| a == "--explain");
         config.caller = std::env::current_dir()?;
         config.config_file = Some(path.canonicalize()?);
         // Resolve all relative paths, reports and executables consistently.
-        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::env::set_current_dir(dir)?;
-        }
+        std::env::set_current_dir(project_dir)?;
         config.root = std::env::current_dir()?;
+        let clean_dir = cleaning.then(|| config.results_dir(args));
+        crate::rules::expand::foreach(&mut config, clean_dir.as_deref())?;
+        crate::rules::validate(&config, &config.root)?;
+        crate::services::validate(&config)?;
         Ok(config)
     }
 
@@ -271,7 +306,7 @@ impl Project {
 
     pub fn resolve(&self, arg: &str, root: &Path) -> Option<PathBuf> {
         if let Some(alias) = self.suites.get(arg) {
-            return Some(alias.clone());
+            return Some(alias.path().to_path_buf());
         }
         if let Some(path) = self.resolve_path(arg, root) {
             return Some(path);

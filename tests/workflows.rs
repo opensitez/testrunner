@@ -641,3 +641,542 @@ fn multiplex_limits_and_command_mode_are_checked_before_startup() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("worker_concurrency"));
     }
 }
+
+#[test]
+fn timed_out_requests_are_cancelled_and_worker_remains_reusable() {
+    for (protocol, width) in [("ready", 2), ("bazel", 2), ("bazel", 1)] {
+        let p = Project::new();
+        for name in ["a", "b", "c"] {
+            p.write(&format!("cases/{name}"), "");
+        }
+        p.write(
+            "peer.py",
+            r#"
+import json,sys
+ready=sys.argv[1]=='ready'
+width=int(sys.argv[2])
+# A replacement process must not turn a broken exchange into a pass.
+open('started', 'x').close()
+def read():
+    return json.loads(input())
+def reply(row):
+    if ready:
+        row["result"]="PASS"
+    else:
+        row=dict(requestId=row["requestId"],exitCode=0)
+    print(json.dumps(row),flush=True)
+banner='READY 2' if width==2 else 'READY'
+if ready:
+    print(banner,flush=True)
+else:
+    probe=read()
+    print(json.dumps(dict(requestId=probe["requestId"],output=banner)),flush=True)
+slow=read()
+if width==2:
+    reply(read())
+    reply(read())
+cancel=read()
+assert cancel==dict(requestId=slow["requestId"],cancel=True),cancel
+print(json.dumps(dict(requestId=slow["requestId"],wasCancelled=True)),flush=True)
+if width==1:
+    reply(read())
+    reply(read())
+"#,
+        );
+        let mut cfg = json!({"command":["python3","peer.py",protocol,width.to_string()],
+            "protocol":protocol,"worker_concurrency":width,"worker_cancellation":true,
+            "jobs":1,"timeout":1,"results":"out"});
+        if protocol == "bazel" {
+            cfg["bazel_format"] = json!("json");
+            cfg["bazel_ready"] = json!(true);
+        }
+        p.config(cfg);
+        p.call(&["run", "cases", "--json"], 1);
+        let report: Value = serde_json::from_slice(&fs::read(p.report("out")).unwrap()).unwrap();
+        assert_eq!(report["timeouts"], 1, "{report}");
+        assert_eq!(report["passed"], 2, "{report}");
+        assert_eq!(report["errors"], 0, "{report}");
+    }
+}
+
+#[test]
+fn bazel_multiplex_rejects_a_mismatched_advertised_width() {
+    let p = Project::new();
+    p.write("cases/a", "");
+    p.write(
+        "peer.py",
+        r#"
+import json
+probe=json.loads(input())
+print(json.dumps(dict(requestId=probe["requestId"],output="READY 3")),flush=True)
+assert not input()
+"#,
+    );
+    p.config(
+        json!({"command":["python3","peer.py"],"protocol":"bazel","bazel_format":"json",
+        "bazel_ready":true,"worker_concurrency":2,"jobs":1,"timeout":3,"results":"out"}),
+    );
+    p.call(&["run", "cases", "--json"], 1);
+    let report: Value = serde_json::from_slice(&fs::read(p.report("out")).unwrap()).unwrap();
+    assert!(
+        report["executions"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("READY 2"),
+        "{report}"
+    );
+}
+
+#[test]
+fn rules_select_one_dependency_closure_per_invocation() {
+    let p = Project::new();
+    p.write("cases/a", "echo a >> actions");
+    p.write("cases/b", "echo b >> actions");
+    p.config(json!({
+        "protocol":"command", "command":["sh","{file}"], "jobs":1,
+        "setup":[["sh","-c","echo setup >> actions"]],
+        "teardown":[["sh","-c","echo teardown >> actions"]],
+        "rules":{
+            "prepare":{"command":["sh","-c","echo prepare >> actions; touch 'source file'"],"outputs":["source file"]},
+            "build":{"deps":["prepare"],"inputs":["source file"],"command":["sh","-c","echo build >> actions"]},
+            "assets":{"deps":["prepare"],"command":["sh","-c","echo assets >> actions"]},
+            "unused":{"command":["false"]}
+        },
+        "deps":["build"],
+        "suites":{"one":"cases/a","two":{"path":"cases/b","deps":["assets","build"]}}
+    }));
+    let actions = || fs::read_to_string(p.0.join("actions")).unwrap();
+    let plan = p.text(&["plan", "one", "two"]);
+    assert_eq!(plan.matches("Rule prepare ").count(), 1);
+    assert!(plan.find("Rule build ").unwrap() < plan.find("Rule assets ").unwrap());
+    assert!(!plan.contains("unused"));
+    assert_eq!(p.text(&["run", "two", "--list"]).trim(), "cases/b");
+    assert!(!p.0.join("actions").exists());
+    p.text(&["run", "one", "two"]);
+    let lines = actions();
+    assert!(
+        lines.starts_with("setup\nprepare\nbuild\nassets\n"),
+        "{lines}"
+    );
+    assert!(lines.ends_with("teardown\n"));
+    assert_eq!(lines.lines().count(), 7);
+    fs::remove_file(p.0.join("actions")).unwrap();
+    p.text(&["build", "assets", "--list"]);
+    assert!(!p.0.join("actions").exists());
+    p.text(&["build", "assets"]);
+    assert_eq!(actions(), "prepare\nassets\n");
+    p.text(&["run", "one"]);
+    assert_eq!(
+        actions(),
+        "prepare\nassets\nsetup\nprepare\nbuild\na\nteardown\n"
+    );
+}
+
+#[test]
+fn rules_supervise_a_shared_service_through_build_and_discovery() {
+    let p = Project::new();
+    p.write("cases/a", "echo case >> actions");
+    p.config(json!({
+        "protocol":"command","command":["sh","{file}"],
+        "rules":{
+            "web":{"command":["sh","-c","echo service >> actions; echo READY; exec sleep 30"],"ready":{"stdout":"READY"}},
+            "client":{"command":["sh","-c","echo client >> actions"],"deps":["web"]}
+        },
+        "deps":["client","web"],
+        "discovery_command":["sh","-c","echo discover >> actions; echo cases/a"],
+        "teardown":[["sh","-c","echo done >> actions"]]
+    }));
+    let plan = p.text(&["plan", "cases"]);
+    assert!(plan.contains("Services: web "));
+    assert_eq!(
+        fs::read_to_string(p.0.join("actions")).unwrap(),
+        "discover\n"
+    );
+    fs::remove_file(p.0.join("actions")).unwrap();
+    p.text(&["run", "cases"]);
+    assert_eq!(
+        fs::read_to_string(p.0.join("actions")).unwrap(),
+        "service\nclient\ndiscover\ncase\ndone\n"
+    );
+}
+
+#[test]
+fn invalid_rule_graphs_fail_before_hooks() {
+    let p = Project::new();
+    for (rules, why) in [
+        (
+            json!({"a":{"command":["true"],"deps":["b"]},"b":{"command":["true"],"deps":["a"]}}),
+            "a -> b -> a",
+        ),
+        (
+            json!({"a":{"command":["true"],"deps":["missing"]}}),
+            "unknown rule",
+        ),
+        (json!({"a":{"command":[]}}), "requires a program"),
+        (
+            json!({"a":{"command":["true"],"timeout":0}}),
+            "positive timeout",
+        ),
+        (
+            json!({"a":{"command":["true"],"outputs":["x"]},"b":{"command":["true"],"outputs":["x"]}}),
+            "both declare output",
+        ),
+        (
+            json!({"a":{"command":["true"],"outputs":["out"]},"b":{"command":["true"],"outputs":["./out/test"]}}),
+            "overlapping outputs",
+        ),
+        (
+            json!({"a":{"command":["true"],"outputs":["out"]},"b":{"command":["true"],"outputs":["bin/../out"]}}),
+            "both declare output",
+        ),
+        (
+            json!({"a":{"command":["true"],"ready":{"stdout":""}}}),
+            "readiness line",
+        ),
+    ] {
+        p.config(json!({"protocol":"command","command":["true"],"rules":rules,"setup":[["touch","ran"]]}));
+        let out = p.call(&["run", "cases"], 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(why),
+            "{out:?}"
+        );
+        assert!(!p.0.join("ran").exists());
+    }
+}
+
+#[test]
+fn failed_prerequisites_stop_dependents_and_still_clean_up() {
+    let p = Project::new();
+    for (rule, why) in [
+        (
+            json!({"command":["touch","bad"],"inputs":["missing"]}),
+            "missing input",
+        ),
+        (
+            json!({"command":["true"],"outputs":["missing"]}),
+            "missing output",
+        ),
+        (json!({"command":["false"]}), "rule first failed"),
+        (json!({"command":["sleep","30"],"timeout":1}), "timed out"),
+    ] {
+        p.config(json!({"protocol":"command","command":["touch","bad"],
+            "rules":{"first":rule,"next":{"deps":["first"],"command":["touch","bad"]}},
+            "deps":["next"],"teardown":[["touch","done"]],"discovery_command":["touch","bad"]}));
+        let out = p.call(&["run", "cases"], 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(why),
+            "{out:?}"
+        );
+        assert!(!p.0.join("bad").exists());
+        fs::remove_file(p.0.join("done")).unwrap();
+    }
+}
+
+#[test]
+fn standalone_build_does_not_need_a_driver_or_discovery() {
+    let p = Project::new();
+    p.config(json!({
+        "rules":{"generate":{"command":["sh","-c","echo \"$PROFILE\" > cases/program"],"outputs":["cases/program"]}},
+        "profiles":{"ci":{"env":{"PROFILE":"exit 0"}}}
+    }));
+    p.text(&["build", "--profile", "ci", "generate"]);
+    assert_eq!(
+        fs::read_to_string(p.0.join("cases/program")).unwrap(),
+        "exit 0\n"
+    );
+    assert!(String::from_utf8_lossy(&p.call(&["run", "cases"], 1).stderr).contains("--runtime"));
+    p.text(&["run", "cases", "--runtime", "sh"]);
+    p.call(&["build", "unknown"], 1);
+    p.call(&["build", "--list"], 1);
+}
+
+#[test]
+fn rules_overlap_and_release_slots_as_soon_as_dependencies_finish() {
+    let p = Project::new();
+    // A wave-based scheduler deadlocks here. B needs A's successor to start.
+    p.config(json!({"jobs":1,"timeout":5,"rules":{
+        "a":{"command":["sh","-ec","touch a; until test -f b; do sleep .02; done; touch complete"]},
+        "b":{"command":["sh","-ec","touch b; until test -f c; do sleep .02; done"]},
+        "c":{"deps":["a"],"command":["sh","-ec","test -f complete; touch c"]},
+        "all":{"deps":["c","b","a"]}
+    }}));
+    p.text(&["build", "all", "-j", "2"]);
+    assert!(p.0.join("c").is_file());
+    p.call(&["build", "all", "--rule-jobs", "0"], 1);
+}
+
+#[test]
+fn rule_jobs_bound_parallelism_and_failure_cancels_siblings() {
+    let p = Project::new();
+    let exclusive = json!({"command":["sh","-ec","mkdir lock; sleep .1; rmdir lock"]});
+    p.config(json!({"rules":{"a":exclusive,"b":exclusive}}));
+    p.text(&["build", "a", "b", "-j", "2", "--rule-jobs", "1"]);
+    p.config(json!({"command":["true"],"protocol":"command","deps":["all"],
+        "teardown":[["touch","cleaned"]],"rules":{
+        "slow":{"command":["sh","-ec","touch started; sleep 10; touch bad"]},
+        "fail":{"command":["sh","-ec","until test -f started; do sleep .02; done; exit 5"],"timeout":4},
+        "all":{"deps":["slow","fail"],"command":["touch","bad"]}
+    }}));
+    let start = std::time::Instant::now();
+    let output = p.call(&["run", "cases", "--rule-jobs", "2"], 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("rule fail failed"));
+    assert!(start.elapsed().as_secs() < 8);
+    assert!(p.0.join("cleaned").exists());
+    assert!(!p.0.join("bad").exists());
+}
+
+#[test]
+fn incremental_rules_track_direct_and_transitive_sources_and_outputs() {
+    let p = Project::new();
+    p.write("cases/a file.src", "a");
+    p.write("first", "x");
+    p.write("second", "y");
+    let compile = |name: &str| {
+        json!({
+            "deps":["common"],"inputs":[name],"outputs":[format!("out/{name}")],
+            "command":["sh","-ec",r#"echo "$1" >> built; out=$2; cat "$1" > "$out"; shift 2; cat "$@" >> "$out""#,"sh","{input}","{output}","{deps}"]
+        })
+    };
+    p.config(json!({"rule_jobs":1,"rules":{
+        "library":{"srcs":["cases/**/*.src"]},
+        "common":{"deps":["library"]},
+        "first":compile("first"),"second":compile("second"),
+        "all":{"deps":["first","second"]}
+    }}));
+    let build = |expected: &str| {
+        p.text(&["build", "all"]);
+        assert_eq!(fs::read_to_string(p.0.join("built")).unwrap(), expected);
+        p.write("built", "");
+    };
+    let both = "first\nsecond\n";
+    build(both);
+    build("");
+    assert_eq!(fs::read_to_string(p.0.join("out/first")).unwrap(), "xa");
+    p.write("first", "z");
+    build("first\n");
+    p.write("cases/a file.src", "b");
+    build(both);
+    p.write("cases/b.src", "c");
+    build(both);
+    assert_eq!(fs::read_to_string(p.0.join("out/first")).unwrap(), "zbc");
+    fs::remove_file(p.0.join("cases/b.src")).unwrap();
+    build(both);
+    p.write("out/second", "zz");
+    build("second\n");
+    fs::remove_file(p.0.join("out/first")).unwrap();
+    build("first\n");
+    p.text(&["build", "--rebuild", "all"]);
+    assert_eq!(fs::read_to_string(p.0.join("built")).unwrap(), both);
+}
+
+#[test]
+fn successful_checks_cache_but_failures_and_volatile_dependencies_do_not() {
+    let p = Project::new();
+    let rule = |v: &str, cmd: &str| {
+        p.config(json!({"env":{"V":v},"rules":{
+        "check":{"inputs":["cases"],"cache":true,"command":["sh","-ec",cmd]},
+        "volatile":{"inputs":["cases"],"outputs":["value"],"cache":false,"command":["touch","value"]},
+        "child":{"deps":["volatile"],"cache":true,"command":["sh","-c","echo c >> actions"]}
+    }}))
+    };
+    let cmd = "echo $V >> actions; test ! -e fail";
+    rule("a", cmd);
+    p.text(&["build", "check"]);
+    p.text(&["build", "check"]);
+    p.write("fail", "");
+    p.call(&["build", "check", "--rebuild"], 1);
+    fs::remove_file(p.0.join("fail")).unwrap();
+    p.text(&["build", "check"]);
+    rule("b", cmd);
+    p.text(&["build", "check"]);
+    rule("b", "echo changed >> actions");
+    p.text(&["build", "check"]);
+    p.write("cases/nested", "x");
+    p.text(&["build", "check"]);
+    for _ in 0..2 {
+        p.text(&["build", "child"]);
+    }
+    assert_eq!(
+        fs::read_to_string(p.0.join("actions")).unwrap(),
+        "a\na\na\nb\nchanged\nchanged\nc\nc\n"
+    );
+}
+
+#[test]
+fn invalid_or_empty_source_groups_do_not_launch_a_command() {
+    let p = Project::new();
+    for rule in [
+        json!({}),
+        json!({"srcs":["["]}),
+        json!({"srcs":["cases/**/*.missing"]}),
+        json!({"inputs":["cases"],"outputs":["bad"]}),
+        json!({"command":["touch","bad","{input}"]}),
+        json!({"command":["touch","bad"],"cache":true,"ready":{"stdout":"x"}}),
+    ] {
+        p.config(json!({"rules":{"dep":rule,"all":{"command":["touch","bad"],"deps":["dep"]}}}));
+        p.call(&["build", "all"], 1);
+        assert!(!p.0.join("bad").exists());
+    }
+}
+
+#[test]
+fn rule_stamps_track_declared_environment_and_forward_generated_files() {
+    let p = Project::new();
+    p.config(json!({"rules":{
+        "generate":{"env_inputs":["MODE"],"command":["sh","-ec","echo \"$MODE\" > 'generated file'"],
+                    "cache":true,"outputs":["generated file"]},
+        "bundle":{"deps":["generate"]},
+        "copy":{"deps":["bundle"],"command":["cp","{deps}","{output}"],"outputs":["out/copy"]}
+    }}));
+    for (mode, hits) in [("one", 0), ("one", 2), ("two", 0)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_testrunner"))
+            .args(["build", "copy"])
+            .env("MODE", mode)
+            .current_dir(&p.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr)
+                .matches("up to date")
+                .count(),
+            hits
+        );
+        assert_eq!(
+            fs::read_to_string(p.0.join("out/copy")).unwrap().trim(),
+            mode
+        );
+    }
+}
+
+#[test]
+fn foreach_expands_once_per_file_and_explains_partial_rebuilds() {
+    let p = Project::new();
+    p.write("cases/a file.src", "1");
+    p.write("cases/b.src", "2");
+    p.config(json!({"rules":{
+        "compile":{"foreach":true,"srcs":["cases/*.src"],"outputs":["out/{stem}.bin"],"command":["cp","{input}","{output}"]},
+        "bundle":{"deps":["compile"],"outputs":["bundle"],"command":["sh","-ec","cat \"$@\" > bundle","sh","{deps}"]}
+    }}));
+    let plan = p.text(&["build", "bundle", "--list"]);
+    assert!(plan.contains("out/a file.bin") && plan.contains("out/b.bin"));
+    assert!(!p.0.join("out").exists());
+    let build = || String::from_utf8(p.call(&["build", "--explain", "bundle"], 0).stderr).unwrap();
+    assert!(build().contains("no saved result"));
+    assert_eq!(build().matches("up to date").count(), 3);
+    p.write("cases/b.src", "3");
+    let changed = build();
+    assert!(
+        changed.contains("inputs changed") && changed.contains("dependency changed"),
+        "{changed}"
+    );
+    assert_eq!(changed.matches("up to date").count(), 1);
+    assert_eq!(fs::read_to_string(p.0.join("bundle")).unwrap(), "13");
+    p.write("bundle", "changed");
+    assert!(build().contains("output changed"));
+    fs::remove_file(p.0.join("bundle")).unwrap();
+    assert!(build().contains("missing output"));
+    fs::remove_file(p.0.join("cases/b.src")).unwrap();
+    let preview = p.text(&["clean", "bundle", "--list"]);
+    assert!(preview.contains("out/b.bin"));
+    assert!(p.0.join("bundle").exists());
+    p.text(&["clean", "bundle"]);
+    for file in ["out/b.bin", "out/a file.bin", "bundle"] {
+        assert!(!p.0.join(file).exists());
+    }
+    assert!(p.0.join("cases/a file.src").exists());
+    assert_eq!(p.text(&["clean"]), "");
+}
+
+#[test]
+fn copy_and_symlink_actions_select_platform_and_preserve_sources() {
+    let p = Project::new();
+    p.write("cases/a file.src", "one");
+    p.config(json!({"rules":{
+        "stage":{"foreach":true,"srcs":["cases/*.src"],"outputs":["assets/{name}"],
+                 "select":{(std::env::consts::OS):{"action":"copy"},"default":{"command":["false"]}}},
+        "link":{"action":"symlink","inputs":["cases/a file.src"],"outputs":["out/alias"]},
+        "all":{"deps":["stage","link"]}
+    }}));
+    p.text(&["build", "all"]);
+    assert!(p.0.join("out/alias").is_symlink());
+    p.write("cases/a file.src", "two");
+    p.text(&["build", "all"]);
+    for file in ["assets/a file.src", "out/alias"] {
+        assert_eq!(fs::read_to_string(p.0.join(file)).unwrap(), "two");
+    }
+    p.write("assets/a file.src", "user changes");
+    p.call(&["build", "all"], 1);
+    p.text(&["clean"]);
+    assert_eq!(
+        fs::read_to_string(p.0.join("assets/a file.src")).unwrap(),
+        "user changes"
+    );
+    assert!(fs::symlink_metadata(p.0.join("out/alias")).is_err());
+    assert_eq!(
+        fs::read_to_string(p.0.join("cases/a file.src")).unwrap(),
+        "two"
+    );
+    p.call(&["build", "stage"], 1);
+}
+
+#[test]
+fn clean_keeps_preexisting_outputs_modified_trees_and_linked_ancestors() {
+    let p = Project::new();
+    p.write("before", "mine");
+    p.config(json!({"rules":{
+        "make":{"command":["sh","-ec","mkdir -p generated; touch generated/test path/item fresh before"],"outputs":["generated","path/item","fresh","before"]},
+        "other":{"command":["touch","other"],"outputs":["other"]}
+    }}));
+    p.text(&["build", "make", "other"]);
+    p.write("generated/extra", "new");
+    fs::rename(p.0.join("path"), p.0.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", p.0.join("path")).unwrap();
+    p.text(&["clean", "make"]);
+    for file in [
+        "before",
+        "generated/test",
+        "generated/extra",
+        "elsewhere/item",
+        "other",
+    ] {
+        assert!(p.0.join(file).exists(), "{file}");
+    }
+    assert!(!p.0.join("fresh").exists());
+    p.text(&["clean"]);
+    assert!(!p.0.join("other").exists());
+}
+
+#[test]
+fn bad_platform_or_overlapping_foreach_outputs_fail_before_setup() {
+    let p = Project::new();
+    p.write("cases/a.foo", "a");
+    p.write("cases/a.bar", "b");
+    for rule in [
+        json!({"select":{"no-such-platform":{"command":["true"]}}}),
+        json!({"action":"copy","inputs":["cases/a.foo"],"outputs":["out"],"command":["false"]}),
+        json!({"foreach":true,"srcs":["cases/*"],"action":"copy","outputs":["out/{stem}"]}),
+        json!({"foreach":true,"inputs":["cases/a.foo"],"command":["true"],"outputs":["out/{typo}"]}),
+    ] {
+        p.config(json!({"setup":[["touch","started"]],"command":["true"],"protocol":"command","rules":{"compile":rule}}));
+        p.call(&["run", "cases"], 1);
+        assert!(!p.0.join("started").exists());
+    }
+}
+
+#[test]
+fn rebuilding_does_not_adopt_files_added_to_generated_directories() {
+    let p = Project::new();
+    p.config(
+        json!({"rules":{"assets":{"inputs":["cases"],"outputs":["assets"],
+        "command":["sh","-ec","mkdir -p assets; touch assets/generated"]}}}),
+    );
+    p.text(&["build", "assets"]);
+    p.write("assets/notes", "keep");
+    p.text(&["build", "assets", "--rebuild"]);
+    p.text(&["clean", "assets"]);
+    assert_eq!(
+        fs::read_to_string(p.0.join("assets/notes")).unwrap(),
+        "keep"
+    );
+}

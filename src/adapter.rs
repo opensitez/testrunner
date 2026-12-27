@@ -119,6 +119,14 @@ fn response(format: BazelFormat, bytes: &[u8]) -> Result<WorkResponse, String> {
 }
 
 fn decode_response(format: BazelFormat, bytes: &[u8]) -> Result<WorkResponse, String> {
+    let reply = parse_response(format, bytes)?;
+    if reply.was_cancelled {
+        return Err("worker cancelled a request".into());
+    }
+    Ok(reply)
+}
+
+fn parse_response(format: BazelFormat, bytes: &[u8]) -> Result<WorkResponse, String> {
     let reply: WorkResponse = match format {
         BazelFormat::Json => {
             if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
@@ -146,9 +154,6 @@ fn decode_response(format: BazelFormat, bytes: &[u8]) -> Result<WorkResponse, St
             reply
         }
     };
-    if reply.was_cancelled {
-        return Err("worker cancelled a request".into());
-    }
     Ok(reply)
 }
 
@@ -305,7 +310,9 @@ impl Session<'_> {
                 break;
             }
             let driver = current.as_mut().unwrap();
-            let keep = if self.config.worker_width() > 1 {
+            let keep = if self.config.worker_width() > 1
+                || (self.config.worker_cancellation && driver.bazel.is_some())
+            {
                 self.multiplex(driver, schedule, lease, cold, results)
             } else {
                 self.execute(driver, lease, results)
@@ -423,7 +430,7 @@ impl Driver {
         })?;
         // A stalled worker must not block its supervisor on a full stdin pipe.
         let input = if let Some(mut pipe) = child.stdin.take() {
-            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(width);
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(2 * width);
             std::thread::Builder::new().spawn(move || {
                 for request in rx {
                     if pipe.write_all(&request).and_then(|_| pipe.flush()).is_err() {
@@ -442,7 +449,7 @@ impl Driver {
             bazel,
             bazel_args: config.bazel_args.clone(),
             needs_ready,
-            next_id: 2,
+            next_id: if width == 1 { 0 } else { 2 },
         };
         if let Some(format) = bazel
             && driver.needs_ready
@@ -590,7 +597,7 @@ impl Driver {
         // EOF lets a cooperative driver exit cleanly. Child::drop still
         // terminates the process group if it ignores shutdown.
         self.input.take();
-        let _ = self.child.wait_timeout(Duration::from_millis(100));
+        let _ = self.child.wait_timeout(Duration::from_millis(500));
     }
 }
 
