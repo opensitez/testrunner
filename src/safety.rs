@@ -36,7 +36,8 @@ impl WatchdogStop {
     fn wait_locked(&self, requested: std::sync::MutexGuard<'_, bool>, interval: Duration) -> bool {
         // The predicate survives a request made before the monitor parks;
         // wait_timeout_while also tolerates spurious notifications.
-        let (requested, _) = self.wake
+        let (requested, _) = self
+            .wake
             .wait_timeout_while(requested, interval, |requested| !*requested)
             .unwrap();
         *requested
@@ -49,7 +50,15 @@ static CHILD_GROUPS: [std::sync::atomic::AtomicI32; 1024] =
 
 #[cfg(unix)]
 extern "C" fn interrupted(signal: libc::c_int) {
-    // No locks, allocation, or formatting inside a signal handler.
+    kill_children();
+    unsafe {
+        libc::_exit(128 + signal);
+    }
+}
+
+/// No locks, allocation, or formatting. Also used from the signal handler.
+pub fn kill_children() {
+    #[cfg(unix)]
     for group in &CHILD_GROUPS {
         let pid = group.load(Ordering::Relaxed);
         if pid > 1 {
@@ -57,9 +66,6 @@ extern "C" fn interrupted(signal: libc::c_int) {
                 libc::kill(-pid, libc::SIGKILL);
             }
         }
-    }
-    unsafe {
-        libc::_exit(128 + signal);
     }
 }
 
@@ -139,14 +145,21 @@ fn spawn_limited(command: &mut Command, limit: u64) -> io::Result<Child> {
         // Inherited across posix_spawn. A pre_exec closure forces Rust's
         // fork/exec handshake, which can strand concurrent macOS worker boots.
         let result = CORE_LIMIT.get_or_init(|| {
-            let core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            let core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
             if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } == 0 {
                 Ok(())
             } else {
-                Err(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))
+                Err(io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO))
             }
         });
-        if let Err(errno) = result { return Err(io::Error::from_raw_os_error(*errno)); }
+        if let Err(errno) = result {
+            return Err(io::Error::from_raw_os_error(*errno));
+        }
     }
     #[cfg(unix)]
     {
@@ -179,7 +192,10 @@ fn spawn_limited(command: &mut Command, limit: u64) -> io::Result<Child> {
             });
         }
     }
+    let before = std::time::Instant::now();
     let mut process = command.spawn()?;
+    crate::bench::spawned(before.elapsed());
+    let measuring = crate::bench::active();
     let pid = process.id();
     #[cfg(unix)]
     let group_slot = match CHILD_GROUPS.iter().position(|slot| {
@@ -196,13 +212,16 @@ fn spawn_limited(command: &mut Command, limit: u64) -> io::Result<Child> {
     };
     let stop = Arc::new(WatchdogStop::default());
     let exceeded = Arc::new(AtomicU64::new(0));
-    let monitor = if limit != 0 {
+    let monitor = if limit != 0 || measuring {
         let stop = stop.clone();
         let exceeded = exceeded.clone();
         Some(std::thread::spawn(move || {
             while !stop.is_requested() {
                 if let Some(bytes) = resident_bytes(pid) {
-                    if bytes > limit {
+                    if measuring {
+                        crate::bench::memory(bytes);
+                    }
+                    if limit != 0 && bytes > limit {
                         exceeded.store(bytes, Ordering::Relaxed);
                         kill_group(pid);
                         break;
@@ -332,8 +351,14 @@ mod tests {
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_ne!(CHILD_GROUPS[slot].load(Ordering::Relaxed), pid);
         let mut status = 0;
-        assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[test]

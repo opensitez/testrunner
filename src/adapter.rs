@@ -1,5 +1,5 @@
 //! Per-case commands, JSONL batches and persistent workers share the scheduler, process
-//! supervision, journaling and reports with the persistent Vybe pool.
+//! supervision, journaling and reports.
 use crate::model::{TestExecution, TestResult};
 use crate::project::{Project, Protocol};
 use crate::run::{self, Mode, Outcome};
@@ -62,7 +62,11 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Reply, String> {
     Ok(Reply {
         result,
         message: message.text().trim_end().to_owned(),
-        retire: matches!(status, "PANIC" | "CRASH" | "TIMEOUT"),
+        retire: matches!(status, "PANIC" | "CRASH" | "TIMEOUT")
+            || match row.get("retire") {
+                None => false,
+                Some(flag) => flag.as_bool().ok_or("invalid retire flag")?,
+            },
     })
 }
 
@@ -140,14 +144,29 @@ impl Session<'_> {
 
     // One worker per scheduler thread. Never reserve a second test while a
     // worker is busy. A crash therefore affects only the outstanding request.
-    fn worker(&self, schedule: &Arc<Schedule>, cold: bool, results: &mut Vec<TestExecution>) {
+    fn worker(
+        &self,
+        schedule: &Arc<Schedule>,
+        cold: bool,
+        spares: &std::sync::Mutex<Vec<Driver>>,
+        results: &mut Vec<TestExecution>,
+    ) {
         let mut current: Option<Driver> = None;
+        let mut replacement = false;
         while let Some(lease) = schedule.lease() {
             // A driver may have exited while its lane was idle.
             if let Some(driver) = &mut current
                 && !matches!(driver.child.try_wait(), Ok(None))
             {
                 current = None;
+            }
+            if current.is_none() && replacement && !cold {
+                while let Some(mut driver) = spares.lock().unwrap().pop() {
+                    if matches!(driver.child.try_wait(), Ok(None)) {
+                        current = Some(driver);
+                        break;
+                    }
+                }
             }
             if current.is_none() {
                 let cmd = self
@@ -160,6 +179,11 @@ impl Session<'_> {
                         continue;
                     }
                 }
+            }
+            replacement = true;
+            if schedule.is_cancelled() {
+                lease.retry();
+                break;
             }
             if !self.execute(current.as_mut().unwrap(), lease, results) {
                 current = None;
@@ -186,6 +210,7 @@ impl Session<'_> {
         };
         if !keep {
             let _ = driver.child.kill();
+            let _ = driver.child.wait();
         }
         self.record(
             lease,
@@ -205,6 +230,7 @@ struct Driver {
     input: Option<mpsc::SyncSender<Vec<u8>>>,
     output: mpsc::Receiver<crate::output::OutputEvent>,
     needs_ready: bool,
+    boot: Instant,
 }
 
 type Failure = (TestResult, String);
@@ -216,6 +242,7 @@ impl Driver {
         } else {
             Stdio::null()
         };
+        let boot = Instant::now();
         let mut child = crate::safety::spawn(cmd.stdin(stdin).stdout(Stdio::piped()))?;
         let mut reader = BufReader::new(child.stdout.take().unwrap());
         let (tx, output) = mpsc::sync_channel(4);
@@ -245,6 +272,7 @@ impl Driver {
             input,
             output,
             needs_ready: persistent,
+            boot,
         })
     }
 
@@ -307,6 +335,7 @@ impl Driver {
                     if line != b"READY\n" && line != b"READY\r\n" {
                         return Err((TestResult::Error, "expected READY from worker".into()));
                     }
+                    crate::bench::ready(self.boot.elapsed());
                     self.needs_ready = false;
                     line.clear();
                     self.send(path)?;
@@ -376,19 +405,45 @@ pub fn run(
         schedule.cancel();
         return Vec::new();
     };
+    let spares = crate::pool::reserve(config, cold, threads, schedule.total(), || {
+        let cmd = config.command_for(&config.command, &[], "{files}");
+        Driver::spawn(cmd, true).ok()
+    });
     pool.install(|| {
         (0..threads)
             .into_par_iter()
             .map(|_| {
                 let mut results = Vec::new();
                 if config.protocol == Protocol::Worker {
-                    session.worker(&schedule, cold, &mut results);
+                    session.worker(&schedule, cold, &spares, &mut results);
                     return results;
                 }
                 while let Some(lease) = schedule.lease() {
                     if config.protocol == Protocol::Command {
                         let path = lease.path();
-                        let cmd = config.command_for(&config.command, &[path], "{file}");
+                        let (cmd, mode, expected) = match &config.test_params {
+                            None => (
+                                config.command_for(&config.command, &[path], "{file}"),
+                                Mode::Run,
+                                0,
+                            ),
+                            Some(params) => match params.prepare(config, path) {
+                                Ok(settings) => settings,
+                                Err(error) => {
+                                    start(path, 0);
+                                    session.record(
+                                        lease,
+                                        Outcome {
+                                            result: TestResult::Error,
+                                            message: format!("test parameters: {error:#}"),
+                                            duration_ms: 0,
+                                        },
+                                        &mut results,
+                                    );
+                                    continue;
+                                }
+                            },
+                        };
                         let on_start = |pid| start(path, pid);
                         let on_slow = |secs| slow(path, secs);
                         let out = if let Some(argv) = &config.result_adapter {
@@ -402,7 +457,13 @@ pub fn run(
                                 &on_slow,
                             )
                         } else {
-                            run::execute(cmd, Mode::Run, timeout, &on_slow, 0, &on_start)
+                            let mode = if config.result_format == crate::project::ResultFormat::Tap
+                            {
+                                Mode::Tap
+                            } else {
+                                mode
+                            };
+                            run::execute(cmd, mode, timeout, &on_slow, expected, &on_start)
                         };
                         session.record(lease, out, &mut results);
                     } else {

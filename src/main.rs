@@ -1,32 +1,42 @@
-//! Project-configured test runner with a backwards-compatible Vybe adapter.
+//! Project-configured test runner.
 //! Drivers run as external processes selected by the project configuration.
 
 mod adapter;
-mod result_adapter;
-mod project;
-mod profiles;
-mod model;
+mod bench;
+mod cli;
 mod concurrency;
+mod export;
+mod inventory;
+mod model;
+mod output;
+mod params;
+mod pool;
+mod profiles;
+mod project;
+mod report;
 mod reporter;
 mod reporting;
-mod schedule;
-mod output;
-mod pool;
-mod report;
+mod result_adapter;
 mod run;
 mod safety;
+mod schedule;
+mod services;
 mod style;
 mod suites;
+mod tap;
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 const HELP: &str = "\
 testrunner — run a project's tests with its configured driver
 
 Usage:
-  testrunner run <suite-or-path>... [options]
+  testrunner init [--protocol NAME] [--tests DIR] [-- PROGRAM ARG...]
+  testrunner plan <targets...> [options]
+  testrunner run <targets...> [options]
+  testrunner bench <targets...> [--repeat N] [--json]
+  testrunner compare BEFORE.json AFTER.json [--json]
   testrunner summary <suite-or-path>... [options]
   testrunner dashboard [--sort COL] [--desc] [--watch] [options]
 
@@ -35,8 +45,21 @@ Project options:
   --profile NAME      select a named execution profile
   --results DIR       override the report directory
 
+Selection for plan, run and bench:
+  --write-manifest FILE  save selected paths to a new file
+  --manifest FILE        use a frozen list instead of targets
+  --rerun REPORT         replay the cases in a JSON report instead of targets
+  --failed               only failures, timeouts and errors from --rerun or the latest report
+  --shard INDEX/TOTAL    take one disjoint shard of the sorted list, starting at 1
+
 Run options:
+  --tap FILE          stream TAP 13 results to a file or - for stdout
+  --result-format FMT read command verdicts from exit codes or TAP (exit, tap)
+  --junit FILE        write a JUnit XML report
   --list              print discovered tests without running them
+  --runtime CMD       override the driver or run without a config
+  --protocol NAME     choose command or worker for --runtime
+  --ext LIST          filter directory scans by extension, e.g. js,mjs
   --tests DIR         override the test root
   --cold              start a fresh process for each case
   -j N                set the number of workers
@@ -49,10 +72,6 @@ Run options:
   --durable-journal   sync each start before dispatch
   --verbose           stream failures as they happen
 
-Vybe options:
-  --vybex PATH        override the Vybe executable
-  --runtime CMD       use an external runtime such as node or go run
-
 Only use trusted projects. Discovery can run commands from the config.";
 
 fn main() -> Result<()> {
@@ -63,14 +82,21 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(command, Some("help" | "-h" | "--help"))
-        || (matches!(command, Some("run" | "summary" | "dashboard"))
-            && matches!(args.get(1).map(String::as_str), Some("-h" | "--help")))
+        || (matches!(
+            command,
+            Some("run" | "summary" | "dashboard" | "init" | "compare" | "plan" | "bench")
+        ) && matches!(args.get(1).map(String::as_str), Some("-h" | "--help")))
     {
         println!("{HELP}");
         return Ok(());
     }
+    if let Some(cmd @ ("run" | "plan" | "bench" | "summary" | "dashboard")) = command {
+        cli::validate(cmd, &args[1..])?;
+    }
     match command {
-        Some("run") => cmd_run(&args[1..]),
+        Some(cmd @ ("run" | "plan" | "bench")) => cmd_run(cmd, &args[1..]),
+        Some("init") => cli::init(&args[1..]),
+        Some("compare") => export::compare(&args[1..]),
         Some("summary") => cmd_summary(&args[1..]),
         Some("dashboard") => cmd_dashboard(&args[1..]),
         _ => {
@@ -98,7 +124,14 @@ fn positionals(args: &[String]) -> Vec<&String> {
         if arg.starts_with("--") || arg == "-j" {
             skip_next = !matches!(
                 arg.as_str(),
-                "--verbose" | "--cold" | "--progress" | "--json" | "--save" | "--durable-journal" | "--list"
+                "--verbose"
+                    | "--cold"
+                    | "--progress"
+                    | "--json"
+                    | "--save"
+                    | "--durable-journal"
+                    | "--list"
+                    | "--failed"
             );
             continue;
         }
@@ -172,7 +205,7 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
     let mut rows: std::collections::BTreeMap<String, Row> = Default::default();
 
     // The suites are the directories under `tests/` — the same list that gives
-    // a never-run suite its row further down. When full Vybe suites are
+    // a never-run suite its row further down. When full directory suites are
     // available, read only their canonical logs.
     //
     // Reading every `.txt` in the directory counted a test once per file it
@@ -183,7 +216,7 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
     // reported 11920 tests for a 5954-test suite at a blended 73% — neither
     // run's number — and `done` ran past 100%, because `expected` came from the
     // one log still in flight while ok/fail came from both.
-    let generic = project.protocol != project::Protocol::Vybe;
+    let generic = !project.directory_suites;
     let test_root = project.tests.as_deref().unwrap_or(Path::new("tests"));
     let extracted = if generic {
         project.suites.keys().cloned().collect()
@@ -199,7 +232,7 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
             }
         }
     }
-    // A fresh Vybe profile may contain only category runs. Display those
+    // A fresh directory-based profile may contain only category runs. Display those
     // targets separately until a full suite is saved. Never sum overlaps.
     let per_target = logs.is_empty();
     if per_target {
@@ -208,7 +241,9 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
         for entry in std::fs::read_dir(&saved_dir).into_iter().flatten() {
             let log = entry?.path();
             if log.is_file() && log.extension().is_some_and(|ext| ext == "txt") {
-                let suite = project.suites.iter()
+                let suite = project
+                    .suites
+                    .iter()
                     .find(|(_, path)| saved_log_path(results_dir, path) == log)
                     .map(|(alias, _)| alias.clone())
                     .unwrap_or_else(|| log.file_stem().unwrap().to_string_lossy().into_owned());
@@ -216,8 +251,11 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
             }
         }
     }
-    anyhow::ensure!(!logs.is_empty(),
-        "no suite logs in {} — run `testrunner run <suite> --save` first", saved_dir.display());
+    anyhow::ensure!(
+        !logs.is_empty(),
+        "no suite logs in {} — run `testrunner run <suite> --save` first",
+        saved_dir.display()
+    );
 
     let now = std::time::SystemTime::now();
     for (log, suite) in &logs {
@@ -301,9 +339,7 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
             "fail" | "failed" => a.1.failed.cmp(&b.1.failed),
             "skip" | "skipped" => a.1.skipped.cmp(&b.1.skipped),
             "timeout" => a.1.timeout.cmp(&b.1.timeout),
-            "total" => {
-                completed(a.1).cmp(&completed(b.1))
-            }
+            "total" => completed(a.1).cmp(&completed(b.1)),
             _ => pct(a.1)
                 .partial_cmp(&pct(b.1))
                 .unwrap_or(std::cmp::Ordering::Equal),
@@ -376,9 +412,7 @@ fn render_dashboard(args: &[String], results_dir: &Path, project: &project::Proj
     // A suite whose saver exists but has produced no verdict yet has nothing to
     // rank, so it sorts below the ones that do — with the never-saved rows,
     // which look the same because they mean the same thing: no data.
-    let (measured, queued): (Vec<_>, Vec<_>) = ordered
-        .iter()
-        .partition(|(_, r)| completed(r) > 0);
+    let (measured, queued): (Vec<_>, Vec<_>) = ordered.iter().partition(|(_, r)| completed(r) > 0);
     for (lang, r) in &measured {
         let total = completed(r);
         // A finished log never announced an expectation, and it does not need
@@ -553,13 +587,22 @@ fn cmd_summary(args: &[String]) -> Result<()> {
     );
 
     for target in targets {
-        let logs = if project.protocol != project::Protocol::Vybe {
-            let root = project.tests.as_deref().unwrap_or_else(|| Path::new("tests"));
-            let path = project.resolve(target, root).unwrap_or_else(|| target.into());
+        let logs = if !project.directory_suites {
+            let root = project
+                .tests
+                .as_deref()
+                .unwrap_or_else(|| Path::new("tests"));
+            let path = project
+                .resolve(target, root)
+                .unwrap_or_else(|| target.into());
             let log = saved_log_path(&results_dir, &path);
             if log.is_file() {
                 vec![log]
-            } else if Path::new(target).extension().is_some_and(|ext| ext == "txt") && Path::new(target).is_file() {
+            } else if Path::new(target)
+                .extension()
+                .is_some_and(|ext| ext == "txt")
+                && Path::new(target).is_file()
+            {
                 vec![target.into()]
             } else {
                 Vec::new()
@@ -739,26 +782,9 @@ fn print_saved_summary(target: &str, paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Say which binary is being driven, and say it loudly when it is a debug one.
-///
-/// A debug `vybex` is roughly an order of magnitude slower to COMPILE a
-/// program, and the deadline is per test, so the difference does not show up as
-/// "slower" — it shows up as TIMEOUT on whichever tests happen to sit near the
-/// line. Measured 2026-08-04: all 148 Pascal timeouts were tests that inject
-/// the Generics.Collections prelude, 27–56s each under `target/debug/vybex` and
-/// ~5s under release. Zero of them time out on the release binary. A verdict
-/// that flips with the profile is worse than a slow run, so name the binary.
-/// When this run started, and when the binary it drives was built.
-///
-/// A saved log is otherwise undatable from the inside. Its mtime tells you when
-/// the run FINISHED, and nothing at all tells you which `vybex` produced it —
-/// so a log written minutes before a rebuild is indistinguishable from one
-/// written after, and gets read as evidence for code it never executed.
-/// `testrunner` deliberately links nothing from Vybe (see `Cargo.toml`), so it
-/// is not even rebuilt when the compiler changes and its own mtime says
-/// nothing. The binary's mtime is the honest answer to "is this result current".
-fn provenance(vybex: &std::path::Path) -> String {
-    let built = std::fs::metadata(vybex)
+/// Include the driver build time in saved logs.
+fn provenance(driver: &std::path::Path) -> String {
+    let built = std::fs::metadata(driver)
         .and_then(|m| m.modified())
         .map(|t| {
             chrono::DateTime::<chrono::Local>::from(t)
@@ -769,34 +795,128 @@ fn provenance(vybex: &std::path::Path) -> String {
     format!(
         "started {} · {} built {built}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-        vybex.display(),
+        driver.display(),
     )
-}
-
-fn warn_if_debug_binary(vybex: &std::path::Path) {
-    let looks_debug = vybex.components().any(|c| c.as_os_str() == "debug");
-    let release = std::path::Path::new("target/release/vybex");
-    if looks_debug && release.exists() {
-        eprintln!(
-            "note: driving {} — a DEBUG build. Compile-bound tests can TIME OUT \
-             here and pass under --vybex target/release/vybex.",
-            vybex.display()
-        );
-    }
 }
 
 // ── run ─────────────────────────────────────────────────────────────────────
 
-fn cmd_run(args: &[String]) -> Result<()> {
+fn cmd_run(action: &str, args: &[String]) -> Result<()> {
     let mut config = project::Project::load(args)?;
-    let generic = config.protocol != project::Protocol::Vybe;
-    let vybex = PathBuf::from(flag(args, "--vybex").unwrap_or(&config.command[0]));
-    if !generic { warn_if_debug_binary(&vybex); }
-    let runtime: Option<Vec<String>> =
-        flag(args, "--runtime").map(|cmd| cmd.split_whitespace().map(str::to_string).collect());
-    anyhow::ensure!(runtime.as_ref().is_none_or(|cmd| !cmd.is_empty()), "--runtime requires a command");
-    anyhow::ensure!(!generic || (runtime.is_none() && flag(args, "--vybex").is_none()),
-        "--runtime and --vybex apply only to the vybe protocol");
+    let runtime = flag(args, "--runtime").map(cli::runtime).transpose()?;
+    if let Some(command) = runtime {
+        // A complete runtime command is always literal argv. A driver may
+        // opt in to the READY protocol without a project configuration.
+        let worker = flag(args, "--protocol").map_or_else(
+            || command.iter().skip(1).any(|arg| arg == "--worker"),
+            |p| p == "worker",
+        );
+        if worker {
+            anyhow::ensure!(
+                !command.iter().any(|arg| arg == "{file}"),
+                "worker reads paths on stdin"
+            );
+            config.protocol = project::Protocol::Worker;
+            config.result_adapter = None;
+            config.test_params = None;
+        } else {
+            config.protocol = project::Protocol::Command;
+            config.worker_spares = 0;
+        }
+        config.command = command;
+        config.batch_size = None;
+    }
+    anyhow::ensure!(
+        !config.command.is_empty(),
+        "no testrunner.json found. Specify --runtime PROGRAM (e.g. testrunner run tests --runtime python3), use --config FILE or run testrunner init"
+    );
+    if let Some(ext) = flag(args, "--ext") {
+        anyhow::ensure!(
+            config.discovery_command.is_none(),
+            "--ext applies to built-in directory scans only"
+        );
+        config.extensions = ext
+            .split(',')
+            .map(|s| s.trim().trim_start_matches('.').to_owned())
+            .collect();
+        anyhow::ensure!(
+            config.extensions.iter().all(|s| !s.is_empty()),
+            "empty --ext value"
+        );
+    }
+    if let Some(format) = flag(args, "--result-format") {
+        config.result_format = if format == "tap" {
+            project::ResultFormat::Tap
+        } else {
+            project::ResultFormat::Exit
+        };
+    }
+    anyhow::ensure!(
+        config.result_format != project::ResultFormat::Tap
+            || (config.protocol == project::Protocol::Command
+                && config.test_params.is_none()
+                && config.result_adapter.is_none()),
+        "TAP input requires command protocol without test_params or result_adapter"
+    );
+    let memory_mb: u64 = match flag(args, "--memory-limit-mb") {
+        Some(value) => value.parse().context("invalid --memory-limit-mb")?,
+        None => config.memory_limit_mb.unwrap_or(512),
+    };
+    safety::configure(memory_mb);
+    let results_dir = config.results_dir(args);
+    // Rolling suite admission is independent of the shared worker count (-j).
+    let suites_at_once: usize = flag(args, "--suites")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(3)
+        .max(1);
+    let root = flag(args, "--tests")
+        .map(PathBuf::from)
+        .or_else(|| config.tests.clone())
+        .unwrap_or_else(|| "tests".into());
+    config.set_test_root(&root);
+    let targets = positionals(args);
+    let replay = flag(args, "--manifest").is_some()
+        || flag(args, "--rerun").is_some()
+        || args.iter().any(|a| a == "--failed");
+    anyhow::ensure!(
+        targets.is_empty() == replay,
+        "supply targets or one of --manifest, --rerun or --failed"
+    );
+    let list = action == "plan" || args.iter().any(|arg| arg == "--list");
+    if action == "bench" {
+        anyhow::ensure!(
+            config.protocol != project::Protocol::Command,
+            "bench requires a worker or jsonl driver with process reuse"
+        );
+    }
+    let passed = services::with_services(&config, &results_dir, list, |services| {
+        run_selected(
+            action,
+            args,
+            &config,
+            services,
+            &results_dir,
+            &root,
+            &targets,
+            suites_at_once,
+        )
+    })?;
+    if !passed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_selected(
+    action: &str,
+    args: &[String],
+    config: &project::Project,
+    services: &mut services::Services,
+    results_dir: &Path,
+    root: &Path,
+    targets: &[&String],
+    suites_at_once: usize,
+) -> Result<bool> {
     let verbose = args.iter().any(|a| a == "--verbose");
     // Warm workers are the default; `--cold` forces one fresh process per test,
     // which is the only way to prove a reset is not leaking state between them.
@@ -818,84 +938,164 @@ fn cmd_run(args: &[String]) -> Result<()> {
     // 60s, matching the point at which cargo declares a test worth mentioning.
     let timeout: u64 = flag(args, "--timeout")
         .and_then(|n| n.parse().ok())
-        .or(config.timeout).unwrap_or(60);
+        .or(config.timeout)
+        .unwrap_or(60);
     anyhow::ensure!(timeout > 0, "--timeout must be greater than zero");
-    let memory_mb: u64 = match flag(args, "--memory-limit-mb") {
-        Some(value) => value.parse().context("invalid --memory-limit-mb")?,
-        None => config.memory_limit_mb.unwrap_or(512),
-    };
-    safety::configure(memory_mb);
-    let results_dir = config.results_dir(args);
-    // Rolling suite admission is independent of the shared worker count (-j).
-    let suites_at_once: usize = flag(args, "--suites")
+    // Account for memory budgets and warm spares without forcing all machines
+    // down to two workers. Explicit concurrency remains the caller's choice.
+    let threads = flag(args, "-j")
         .and_then(|n| n.parse().ok())
-        .unwrap_or(3)
-        .max(1);
-    let root = flag(args, "--tests").map(PathBuf::from).or_else(|| config.tests.clone()).unwrap_or_else(|| "tests".into());
-    config.set_test_root(&root);
-    let targets = positionals(args);
-    anyhow::ensure!(!targets.is_empty(), "no suites or paths given");
-    let mut roots = Vec::new();
-    for target in &targets {
-        let resolved = config.resolve(target, &root).with_context(|| {
-            format!(
-                "no such suite or path: `{target}` (looked for it and for {}/{target})",
-                root.display()
+        .or(config.jobs)
+        .unwrap_or_else(concurrency::default_jobs);
+    anyhow::ensure!(threads > 0, "-j must be greater than zero");
+    let under = config.command.join(" ");
+    let inventory::Inventory {
+        roots,
+        files,
+        owner,
+    } = inventory::Inventory::select(config, args, targets, root, services, timeout, &under)?;
+    if action == "plan" {
+        let names = config
+            .services
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>();
+        println!(
+            "Config: {}",
+            config.config_file.as_deref().map_or_else(
+                || "none (command line)".to_owned(),
+                |p| p.display().to_string()
             )
-        })?;
-        roots.push(resolved);
-    }
-    // Which target each test came from, so `--save` can write one file per
-    // target rather than pooling several suites into one log. First target
-    // wins if two overlap.
-    let mut files = Vec::new();
-    let mut owner: std::collections::HashMap<PathBuf, usize> = Default::default();
-    for (i, root) in roots.iter().enumerate() {
-        for file in config.collect(root, timeout)? {
-            if owner.contains_key(&file) {
-                continue;
-            }
-            owner.insert(file.clone(), i);
-            files.push(file);
+        );
+        println!(
+            "Profile: {}\nProject: {}\nTests: {}\nResults: {}",
+            flag(args, "--profile").unwrap_or("base"),
+            config.root.display(),
+            root.display(),
+            results_dir.display()
+        );
+        if config.protocol == project::Protocol::Command {
+            println!("Result format: {:?}", config.result_format);
         }
-    }
-    files.sort();
-    if config.protocol == project::Protocol::Worker {
-        for file in &files {
-            anyhow::ensure!(file.to_str().is_some_and(|s| !s.is_empty()
-                && s.len() <= 1024 * 1024 && !s.contains(['\r', '\n', '\0'])),
-                "invalid worker path (expected one UTF-8 line up to 1 MiB): {file:?}");
+        println!(
+            "Driver: {under}\nProtocol: {:?}{}",
+            config.protocol,
+            if cold { " (cold)" } else { "" }
+        );
+        if config.protocol == project::Protocol::Worker {
+            println!(
+                "Spare workers: {}",
+                if cold || threads == 1 || files.len() <= threads {
+                    0
+                } else {
+                    config.worker_spares
+                }
+            );
         }
+        if config.protocol == project::Protocol::Jsonl {
+            println!(
+                "Batch size: {}",
+                if cold {
+                    1
+                } else {
+                    config.batch_size.unwrap_or(32)
+                }
+            );
+        }
+        if let Some(command) = &config.discovery_command {
+            println!(
+                "Discovery: {}  Timeout: {}s",
+                command.join(" "),
+                config.discovery_timeout.unwrap_or(timeout)
+            );
+        }
+        println!(
+            "Workers: {threads}  Active suites: {suites_at_once}  Timeout: {timeout}s  Memory limit: {} MiB per process",
+            flag(args, "--memory-limit-mb")
+                .and_then(|v| v.parse().ok())
+                .or(config.memory_limit_mb)
+                .unwrap_or(512)
+        );
+        println!(
+            "Services: {}  Setup: {}  Teardown: {}",
+            if names.is_empty() {
+                "none".to_string()
+            } else {
+                names.join(", ")
+            },
+            config.setup.len(),
+            config.teardown.len()
+        );
+        let mut counts = vec![0; roots.len()];
+        for idx in owner.values() {
+            counts[*idx] += 1;
+        }
+        for (dir, n) in roots.iter().zip(counts) {
+            println!("  {n}  {}", dir.display());
+        }
+        println!("Total: {} cases", files.len());
+        return Ok(true);
     }
-    anyhow::ensure!(!files.is_empty(), "no test files found");
-
     if args.iter().any(|arg| arg == "--list") {
         use std::io::{self, Write};
         let mut out = io::stdout().lock();
         for file in files {
             if let Err(error) = writeln!(out, "{}", file.display()) {
                 if error.kind() == io::ErrorKind::BrokenPipe {
-                    return Ok(());
+                    return Ok(true);
                 }
                 return Err(error.into());
             }
         }
-        return Ok(());
+        return Ok(true);
     }
 
-    // Account for memory budgets and warm spares without forcing all machines
-    // down to two workers. Explicit concurrency remains the caller's choice.
-    let threads = flag(args, "-j")
-        .and_then(|n| n.parse().ok())
-        .or(config.jobs).unwrap_or_else(concurrency::default_jobs);
-    anyhow::ensure!(threads > 0, "-j must be greater than zero");
-    let under = match &runtime {
-        Some(cmd) => cmd.join(" "),
-        None if generic => config.command.join(" "),
-        None => vybex.display().to_string(),
-    };
+    let stdout_tap = flag(args, "--tap") == Some("-");
+    let mut tap = flag(args, "--tap")
+        .map(|dest| tap::Writer::open(&config.caller, dest, files.len()))
+        .transpose()?;
+    if files.is_empty() {
+        anyhow::ensure!(action != "bench", "no cases to benchmark");
+        eprintln!("[testrunner] no selected cases");
+        if let Some(path) = flag(args, "--junit") {
+            export::junit(
+                &model::TestReport::new(under),
+                &config.caller.join(path),
+                0.,
+            )?;
+        }
+        return Ok(true);
+    }
     let mut groups = vec![Vec::new(); roots.len()];
-    for file in &files { groups[owner[file]].push(file.clone()); }
+    for file in &files {
+        groups[owner[file]].push(file.clone());
+    }
+    let dispatch = |schedule: std::sync::Arc<schedule::Schedule>,
+                    cold: bool,
+                    note: &(dyn Fn(&model::TestExecution) + Sync),
+                    announce: &(dyn Fn(&Path, u64) + Sync),
+                    start: &(dyn Fn(&Path, u32) + Sync)| {
+        adapter::run(
+            config, schedule, threads, timeout, cold, note, announce, start,
+        )
+    };
+    if action == "bench" {
+        let repeat = flag(args, "--repeat").map_or(3, |s| s.parse().unwrap());
+        return bench::run(
+            repeat,
+            json_report,
+            files.len(),
+            &under,
+            threads,
+            |cold, note| {
+                let tasks =
+                    std::sync::Arc::new(schedule::Schedule::new(groups.clone(), suites_at_once));
+                services.supervise(Some(&tasks), || {
+                    Ok(dispatch(tasks.clone(), cold, note, &|_, _| {}, &|_, _| {}))
+                })
+            },
+        );
+    }
     let schedule = std::sync::Arc::new(schedule::Schedule::new(groups, suites_at_once));
     eprintln!(
         "[testrunner] {} test(s){} · {threads} {} workers · {timeout}s timeout · under `{under}`",
@@ -905,7 +1105,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
         } else {
             String::new()
         },
-        if runtime.is_some() || cold || config.protocol == project::Protocol::Command {
+        if cold || config.protocol == project::Protocol::Command {
             "cold"
         } else if config.protocol == project::Protocol::Jsonl {
             "batch"
@@ -914,101 +1114,142 @@ fn cmd_run(args: &[String]) -> Result<()> {
         },
     );
 
-    let mut counts: Vec<_> = roots.iter().map(|root| (root.display().to_string(), 0usize)).collect();
+    let mut counts: Vec<_> = roots
+        .iter()
+        .map(|root| (root.display().to_string(), 0usize))
+        .collect();
     for file in &files {
         counts[owner[file]].1 += 1;
     }
     // The live table and the cargo-style per-test lines cannot share a stream:
     // the table redraws in place. Exactly one of them is on.
     let table = suites::Table::new(&counts, progress);
-    let provenance = provenance(&vybex);
-    if !progress {
+    let provenance = provenance(Path::new(&config.command[0]));
+    if !progress && !stdout_tap {
         println!("\nrunning {} tests", files.len());
         println!("{provenance}");
     }
 
     let started = std::time::Instant::now();
     let mut output = reporting::State::new(reporting::Config {
-        roots: &roots, owner: &owner, results_dir: &results_dir, under: &under,
-        provenance: &provenance, started, table: &table, progress, verbose, save,
+        roots: &roots,
+        owner: &owner,
+        results_dir,
+        under: &under,
+        provenance: &provenance,
+        started,
+        table: &table,
+        progress: progress || stdout_tap,
+        verbose,
+        save,
     })?;
-    let execution_result = std::thread::scope(|scope| -> Result<Vec<model::TestExecution>> {
-        let writer = reporter::Reporter::spawn(scope, reporter::DEFAULT_CAPACITY,
-            move |event| output.handle(event))?;
-        let start = |file: &Path, pid: u32| {
-            if writer.failed() { schedule.cancel(); return; }
-            let (ack, receiver) = if durable_journal && save {
-                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-                (Some(sender), Some(receiver))
-            } else { (None, None) };
-            if writer.send(reporting::Event::Start {
-                path: file.to_owned(), pid, at: std::time::Instant::now(), durable: ack,
-            }).is_err() {
-                schedule.cancel();
-                return;
-            }
-            if let Some(receiver) = receiver {
-                if !matches!(receiver.recv(), Ok(Ok(()))) { schedule.cancel(); }
-            }
-        };
-        let announce = |file: &Path, seconds: u64| {
-            if writer.send(reporting::Event::Slow { path: file.to_owned(), seconds }).is_err() {
-                schedule.cancel();
-            }
-        };
-        let note = |execution: &model::TestExecution| {
-            if writer.send(reporting::Event::Finished {
-                execution: execution.clone(), at: std::time::Instant::now(),
-            }).is_err() { schedule.cancel(); }
-        };
-        let executions = match &runtime {
-            Some(command) => run::run_each_scheduled(
-                schedule.clone(), threads,
-                |file, mode| run::run_foreign(&command[0], &command[1..], file, mode,
-                    timeout, &|seconds| announce(file, seconds), &|pid| start(file, pid)),
-                &note,
-            ),
-            None if generic => adapter::run(&config, schedule.clone(), threads, timeout, cold,
-                &note, &announce, &start),
-            None if cold => run::run_each_scheduled(
-                schedule.clone(), threads,
-                |file, mode| run::run_case(&vybex, file, mode, timeout,
-                    &|seconds| announce(file, seconds), &|pid| start(file, pid)),
-                &note,
-            ),
-            None => pool::run_all_scheduled(&vybex, schedule.clone(), threads,
-                std::time::Duration::from_secs(timeout), &note, &announce, &start),
-        };
-        writer.finish_with(reporting::Event::FinishRun)?;
-        anyhow::ensure!(executions.len() == files.len(),
-            "run incomplete: {} of {} tests finished", executions.len(), files.len());
-        Ok(executions)
+    let execution_result = services.supervise(Some(&schedule), || {
+        std::thread::scope(|scope| -> Result<Vec<model::TestExecution>> {
+            let writer =
+                reporter::Reporter::spawn(scope, reporter::DEFAULT_CAPACITY, move |event| {
+                    if let (Some(tap), reporting::Event::Finished { execution, .. }) =
+                        (&mut tap, &event)
+                    {
+                        tap.case(execution)
+                            .map_err(|err| format!("writing TAP: {err}"))?;
+                    }
+                    output.handle(event)
+                })?;
+            let start = |file: &Path, pid: u32| {
+                if writer.failed() {
+                    schedule.cancel();
+                    return;
+                }
+                let (ack, receiver) = if durable_journal && save {
+                    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                    (Some(sender), Some(receiver))
+                } else {
+                    (None, None)
+                };
+                if writer
+                    .send(reporting::Event::Start {
+                        path: file.to_owned(),
+                        pid,
+                        at: std::time::Instant::now(),
+                        durable: ack,
+                    })
+                    .is_err()
+                {
+                    schedule.cancel();
+                    return;
+                }
+                if let Some(receiver) = receiver {
+                    if !matches!(receiver.recv(), Ok(Ok(()))) {
+                        schedule.cancel();
+                    }
+                }
+            };
+            let announce = |file: &Path, seconds: u64| {
+                if writer
+                    .send(reporting::Event::Slow {
+                        path: file.to_owned(),
+                        seconds,
+                    })
+                    .is_err()
+                {
+                    schedule.cancel();
+                }
+            };
+            let note = |execution: &model::TestExecution| {
+                if writer
+                    .send(reporting::Event::Finished {
+                        execution: execution.clone(),
+                        at: std::time::Instant::now(),
+                    })
+                    .is_err()
+                {
+                    schedule.cancel();
+                }
+            };
+            let executions = dispatch(schedule.clone(), cold, &note, &announce, &start);
+            writer.finish_with(reporting::Event::FinishRun)?;
+            anyhow::ensure!(
+                !schedule.is_cancelled()
+                    && schedule.is_complete()
+                    && executions.len() == files.len(),
+                "run incomplete: {} of {} tests finished",
+                executions.len(),
+                files.len()
+            );
+            Ok(executions)
+        })
     });
     table.finish();
     let executions = execution_result?;
 
     let mut report = model::TestReport::new(under.clone());
+    report.protocol = Some(format!("{:?}", config.protocol).to_ascii_lowercase());
     for exec in executions {
         report.add_execution(exec);
     }
     report.duration_secs = started.elapsed().as_secs();
 
     let secs = started.elapsed().as_secs_f64();
+    if let Some(path) = flag(args, "--junit") {
+        export::junit(&report, &config.caller.join(path), secs)?;
+    }
     if progress {
         report::print_console(&report);
-    } else {
+    } else if !stdout_tap {
         for line in report::cargo_tail(&report, secs, true) {
             println!("{line}");
         }
     }
-    report::print_summary_table(&report, &table.summaries());
+    if !stdout_tap {
+        report::print_summary_table(&report, &table.summaries());
+    }
 
     // Timestamped JSON, and the run-over-run diff that rides on it. Opt-in:
     // one report per run buried `results/` in files nobody opened.
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%9f");
     let out = results_dir.join(format!("run_{stamp}.json"));
     let previous = json_report
-        .then(|| report::latest_previous(&results_dir, &report.runtime, &out))
+        .then(|| report::latest_previous(results_dir, &report.runtime, &out))
         .flatten();
     if json_report {
         report::save_json(&report, &out)?;
@@ -1058,11 +1299,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
         }
     }
 
-    if report.failed == 0 && report.errors == 0 {
-        Ok(())
-    } else {
-        std::process::exit(1)
-    }
+    Ok(report.failed == 0 && report.errors == 0)
 }
 
 /// `tests/php` → `results/testrunner/saved/tests.php.txt`.
@@ -1143,32 +1380,4 @@ fn human_age(secs: u64) -> String {
         100..=5399 => format!("{}m ago", secs / 60),
         _ => format!("{}h ago", secs / 3600),
     }
-}
-
-fn collect(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    for root in roots {
-        let path = root.as_path();
-        if path.is_file() {
-            files.push(path.to_path_buf());
-            continue;
-        }
-        for entry in WalkDir::new(path).into_iter().flatten() {
-            let p = entry.path();
-            if p.is_file() && is_test_source(p) {
-                files.push(p.to_path_buf());
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
-/// A test file is one that carries the extraction header. Anything else in the
-/// tree — the harness included — is not a test.
-fn is_test_source(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    text.lines().take(5).any(|l| l.contains("vybe-test:"))
 }

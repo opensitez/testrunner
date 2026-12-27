@@ -12,17 +12,26 @@ use wait_timeout::ChildExt;
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     #[default]
-    Vybe,
     Command,
     Jsonl,
     Worker,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ResultFormat {
+    #[default]
+    Exit,
+    Tap,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
     #[serde(skip)]
-    caller: PathBuf,
+    pub caller: PathBuf,
+    #[serde(skip)]
+    pub config_file: Option<PathBuf>,
     #[serde(skip)]
     pub root: PathBuf,
     #[serde(skip)]
@@ -31,6 +40,10 @@ pub struct Project {
     pub command: Vec<String>,
     #[serde(default)]
     pub result_adapter: Option<Vec<String>>,
+    #[serde(default)]
+    pub result_format: ResultFormat,
+    #[serde(default)]
+    pub test_params: Option<crate::params::Params>,
     #[serde(default)]
     pub tests: Option<PathBuf>,
     #[serde(default)]
@@ -42,11 +55,25 @@ pub struct Project {
     #[serde(default)]
     pub discovery_command: Option<Vec<String>>,
     #[serde(default)]
+    pub discovery_timeout: Option<u64>,
+    #[serde(default)]
+    pub setup: Vec<Vec<String>>,
+    #[serde(default)]
+    pub services: Vec<crate::services::Service>,
+    #[serde(default)]
+    pub teardown: Vec<Vec<String>>,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub batch_size: Option<usize>,
     #[serde(default)]
     pub jobs: Option<usize>,
+    #[serde(default)]
+    pub worker_spares: usize,
+    #[serde(default)]
+    pub marker: Option<String>,
+    #[serde(default)]
+    pub directory_suites: bool,
     #[serde(default)]
     pub timeout: Option<u64>,
     #[serde(default)]
@@ -74,8 +101,12 @@ impl Project {
                 !args.iter().any(|arg| arg == "--profile"),
                 "--profile requires a project config"
             );
+            let cwd = std::env::current_dir()?;
+
             return Ok(Self {
-                command: vec!["target/debug/vybex".into()],
+                caller: cwd.clone(),
+                root: cwd,
+                protocol: Protocol::Command,
                 ..Self::default()
             });
         };
@@ -114,11 +145,21 @@ impl Project {
                 "worker protocol takes one path at a time, remove batch_size"
             );
         }
-        if config.protocol == Protocol::Vybe {
+        ensure!(
+            config.worker_spares <= 64
+                && (config.worker_spares == 0 || config.protocol == Protocol::Worker),
+            "worker_spares requires a worker driver and must be at most 64"
+        );
+        ensure!(
+            config.marker.as_ref().is_none_or(|m| !m.is_empty()),
+            "empty marker"
+        );
+        if let Some(params) = &config.test_params {
             ensure!(
-                config.command.len() == 1 && config.env.is_empty(),
-                "vybe protocol takes only the executable"
+                config.protocol == Protocol::Command && config.result_adapter.is_none(),
+                "test_params requires a command driver with exit-code verdicts"
             );
+            params.validate()?;
         }
         if let Some(argv) = &config.result_adapter {
             ensure!(
@@ -136,7 +177,13 @@ impl Project {
                 "discovery_command requires a program"
             );
         }
+        ensure!(
+            config.discovery_timeout != Some(0),
+            "discovery_timeout must be positive"
+        );
+        crate::services::validate(&config)?;
         config.caller = std::env::current_dir()?;
+        config.config_file = Some(path.canonicalize()?);
         // Resolve all relative paths, reports and executables consistently.
         if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::env::set_current_dir(dir)?;
@@ -222,7 +269,7 @@ impl Project {
                 let _ = tx.send(discover(&mut output));
             })?;
             let start = Instant::now();
-            let limit = Duration::from_secs(timeout);
+            let limit = Duration::from_secs(self.discovery_timeout.unwrap_or(timeout));
             let paths = rx.recv_timeout(limit).with_context(|| {
                 format!("discovery interrupted or timed out for {}", root.display())
             })??;
@@ -231,9 +278,6 @@ impl Project {
                 .with_context(|| format!("discovery timed out for {}", root.display()))?;
             ensure!(status.success(), "discovery failed for {}", root.display());
             return Ok(paths);
-        }
-        if self.protocol == Protocol::Vybe {
-            return Ok(crate::collect(&[root.to_owned()]));
         }
         if root.is_file() {
             return Ok(vec![root.to_owned()]);
@@ -257,6 +301,11 @@ impl Project {
                         .iter()
                         .any(|ext| path.extension().is_some_and(|v| v == ext.as_str())))
             {
+                if let Some(marker) = &self.marker {
+                    if !crate::params::header(path)?.contains(marker) {
+                        continue;
+                    }
+                }
                 paths.push(path.to_owned());
             }
         }
@@ -283,17 +332,21 @@ impl Project {
     }
 }
 
-fn discover(output: &mut impl std::io::BufRead) -> Result<Vec<PathBuf>> {
+pub fn discover(output: &mut impl std::io::BufRead) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let mut line = Vec::new();
     while let Some(chunk) = crate::output::read_event(output)? {
         ensure!(
-            line.len() + chunk.bytes.len() <= 1024 * 1024,
+            line.len() + chunk.bytes.len() <= 1024 * 1024 + 2,
             "discovered path longer than 1 MiB"
         );
         line.extend(chunk.bytes);
         if chunk.end_of_line {
             let path = std::str::from_utf8(&line)?.trim_end_matches(['\r', '\n']);
+            ensure!(
+                path.len() <= 1024 * 1024 && !path.contains(['\0', '\r']),
+                "invalid discovery path"
+            );
             if !path.is_empty() {
                 paths.push(PathBuf::from(path));
             }
@@ -301,6 +354,10 @@ fn discover(output: &mut impl std::io::BufRead) -> Result<Vec<PathBuf>> {
         }
     }
     if !line.is_empty() {
+        ensure!(
+            line.len() <= 1024 * 1024 && !line.contains(&0) && !line.contains(&13),
+            "invalid discovery path"
+        );
         paths.push(PathBuf::from(String::from_utf8(line)?));
     }
     Ok(paths)

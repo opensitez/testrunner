@@ -38,7 +38,7 @@ pub fn latest_previous(dir: &Path, runtime: &str, skip: &Path) -> Option<(PathBu
 pub fn print_console(report: &TestReport) {
     let rule = "=".repeat(78);
     println!("\n{rule}");
-    println!("VYBE TESTRUNNER REPORT");
+    println!("TESTRUNNER REPORT");
     println!("{rule}");
     println!("Timestamp: {}", report.timestamp);
     println!("Runtime:   {}", report.runtime);
@@ -122,7 +122,12 @@ pub fn print_console(report: &TestReport) {
 /// The per-suite summary table, in the shape `run_lang_tests.py` prints.
 pub fn print_summary_table(report: &TestReport, rows: &[crate::suites::Summary]) {
     println!("\n=== summary ===");
-    let width = rows.iter().map(|row| row.label.len()).max().unwrap_or(8).max(8);
+    let width = rows
+        .iter()
+        .map(|row| row.label.len())
+        .max()
+        .unwrap_or(8)
+        .max(8);
     println!(
         "  {:<width$} {:>7} {:>7} {:>7} {:>5} {:>5} {:>7} {:>9} {:>10}",
         "suite", "%ok", "ok", "fail", "t/o", "skip", "total", "time", "rate"
@@ -130,10 +135,22 @@ pub fn print_summary_table(report: &TestReport, rows: &[crate::suites::Summary])
 
     for row in rows {
         let total = row.passed + row.failed + row.skipped;
-        let pass_rate = if total > 0 { 100.0 * row.passed as f64 / total as f64 } else { 0.0 };
+        let pass_rate = if total > 0 {
+            100.0 * row.passed as f64 / total as f64
+        } else {
+            0.0
+        };
         println!(
             "  {:<width$} {:>7.2} {:>7} {:>7} {:>5} {:>5} {:>7} {:>8.2}s {:>10}",
-            row.label, pass_rate, row.passed, row.failed, row.timeouts, row.skipped, total, row.seconds, format!("{:.0}/s", row.rate),
+            row.label,
+            pass_rate,
+            row.passed,
+            row.failed,
+            row.timeouts,
+            row.skipped,
+            total,
+            row.seconds,
+            format!("{:.0}/s", row.rate),
         );
     }
 
@@ -257,7 +274,9 @@ pub fn compare(prev: &TestReport, curr: &TestReport) -> Diff {
     // whole corpus after running one module reports every other test as a
     // regression — "absent last time" is not "was passing last time".
     let outcomes = |report: &TestReport| {
-        report.executions.iter()
+        report
+            .executions
+            .iter()
             .map(|e| (e.slug(), e.result))
             .collect::<std::collections::HashMap<_, _>>()
     };
@@ -271,7 +290,10 @@ pub fn compare(prev: &TestReport, curr: &TestReport) -> Diff {
 
     Diff {
         prev_timestamp: prev.timestamp.clone(),
-        shared: before.keys().filter(|slug| after.contains_key(*slug)).count(),
+        shared: before
+            .keys()
+            .filter(|slug| after.contains_key(*slug))
+            .count(),
         prev_total: prev.total,
         curr_total: curr.total,
         prev_pass: prev.passed,

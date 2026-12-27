@@ -95,6 +95,8 @@ impl GroupStats {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TestReport {
+    #[serde(default)]
+    pub protocol: Option<String>,
     pub timestamp: String,
     /// What the tests ran under — `target/debug/vybex`, `go run`, `python3`.
     /// A report is only comparable to another with the same runtime.
@@ -115,6 +117,7 @@ pub struct TestReport {
 impl TestReport {
     pub fn new(runtime: String) -> Self {
         Self {
+            protocol: None,
             timestamp: chrono::Local::now().to_rfc3339(),
             runtime,
             total: 0,

@@ -1,20 +1,6 @@
-//! Execute one extracted test file and turn it into a verdict.
-//!
-//! The verdict is the exit code and nothing else — no stdout parsing. `vybex`
-//! already exits 1 on an uncaught error and 0 on a clean run, so this needs no
-//! runtime change, and it is immune to the `[vybex] Project …` banner that
-//! compilation prints on stdout before the program starts.
-//!
-//! One process per test, killed at a wall-clock deadline — the same model as
-//! `testecma::runner::run_test_with_terminate`. Without the deadline a single
-//! non-terminating test hangs the whole suite, and at this scale that is a
-//! matter of when, not if.
-//!
-//! Each test carries its harness inline (spliced from `harness/<lang>/`), so a
-//! case is one self-contained file — which is what lets the same path go to
-//! `vybex`, to `go run`, or into the step debugger unchanged.
-
+//! Process-per-case command execution and bounded output collection.
 use crate::model::TestResult;
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,128 +9,14 @@ use wait_timeout::ChildExt;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Run,
-    Compile,
-    CompileFail,
-    /// Execute it; a NON-zero exit is the pass. `must_fail(script)` asserts a
-    /// wrong result really is caught — distinct from `CompileFail`, which
-    /// asserts the front-end rejects the source before it ever runs.
     RunFail,
-}
-
-/// The exit status a test is expected to end with, from a
-/// `vybe-test-exit: <n>` header. Defaults to 0.
-///
-/// Verdict-is-exit-code has no other way to express a test whose CORRECT
-/// behaviour is a non-zero exit — a PHP script ending in `exit(1)` that real
-/// php also exits 1 on. `run-fail` mode is not the same thing: it accepts ANY
-/// non-zero status, so it cannot tell `exit(1)` from a crash.
-/// The other UNITS a test links alongside its entry file —
-/// `// vybe-test-units: lib_pascal.pas other.py`.
-///
-/// A program is `Program { units: Vec<Bundle> }` and every unit carries its
-/// OWN language, so a cross-language test is just a file list with the entry
-/// LAST (`cli.rs`: "Link the other languages in first ... puts its functions
-/// and classes in the shared global table"). Until this directive there was no
-/// way to spell that in the corpus, which is why interop had zero tests
-/// despite the whole protocol-slot design existing to serve it.
-///
-/// Paths resolve relative to the test file's own directory, so a pair moves
-/// as a directory.
-pub fn extra_units(text: &str, file: &Path) -> Vec<PathBuf> {
-    let dir = file.parent().unwrap_or(Path::new("."));
-    for line in text.lines().take(10) {
-        if let Some((_, rest)) = line.split_once("vybe-test-units:") {
-            return rest
-                .split_whitespace()
-                .map(|name| dir.join(name.trim_end_matches(',')))
-                .collect();
-        }
-    }
-    Vec::new()
-}
-
-pub fn expected_exit(text: &str) -> i32 {
-    for line in text.lines().take(10) {
-        if let Some((_, rest)) = line.split_once("vybe-test-exit:")
-            && let Ok(code) = rest.trim().parse::<i32>()
-        {
-            return code;
-        }
-    }
-    0
-}
-
-impl Mode {
-    /// Read the `vybe-test-mode:` directive out of a file's header.
-    pub fn of(text: &str) -> Mode {
-        for line in text.lines().take(10) {
-            if let Some((_, rest)) = line.split_once("vybe-test-mode:") {
-                return match rest.trim() {
-                    "compile" => Mode::Compile,
-                    "compile-fail" => Mode::CompileFail,
-                    "run-fail" => Mode::RunFail,
-                    _ => Mode::Run,
-                };
-            }
-        }
-        Mode::Run
-    }
+    Tap,
 }
 
 pub struct Outcome {
     pub result: TestResult,
     pub message: String,
     pub duration_ms: u128,
-}
-
-pub fn run_case(
-    vybex: &Path,
-    file: &Path,
-    mode: Mode,
-    timeout_secs: u64,
-    slow: &dyn Fn(u64),
-    start: &dyn Fn(u32),
-) -> Outcome {
-    let text = std::fs::read_to_string(file).unwrap_or_default();
-    let want_exit = expected_exit(&text);
-    let mut cmd = Command::new(vybex);
-    if matches!(mode, Mode::Compile | Mode::CompileFail) {
-        // `-d` disassembles without running: the frontend must accept the
-        // program, nothing more. That is exactly what `compile_ok` asserted.
-        cmd.arg("-d");
-    }
-    // The ENTRY FILE IS FIRST. `single_file::load_many_program` takes
-    // `entry_lang` from `paths.split_first()`, and `cli.rs` says the same —
-    // "the entry file (first positional) ... the rest link alongside it".
-    // Passing the library first made vybex treat PASCAL as the entry language
-    // and run the PHP half as a secondary unit BEFORE it, so the Pascal
-    // functions it called did not exist yet.
-    cmd.arg(file);
-    for unit in extra_units(&text, file) {
-        cmd.arg(unit);
-    }
-    execute(cmd, mode, timeout_secs, slow, want_exit, start)
-}
-
-/// Run the same file under a foreign runtime — `go run`, `python3`, `node`,
-/// `php`. This is the whole reason the tests are ordinary source: the
-/// expectations were written against Vybe's behaviour, so a diff here is
-/// evidence about the corpus, not only about us.
-pub fn run_foreign(
-    program: &str,
-    args: &[String],
-    file: &Path,
-    mode: Mode,
-    timeout_secs: u64,
-    slow: &dyn Fn(u64),
-    start: &dyn Fn(u32),
-) -> Outcome {
-    let want_exit = std::fs::read_to_string(file)
-        .map(|t| expected_exit(&t))
-        .unwrap_or(0);
-    let mut cmd = Command::new(program);
-    cmd.args(args).arg(file);
-    execute(cmd, mode, timeout_secs, slow, want_exit, start)
 }
 
 pub(crate) fn execute(
@@ -178,13 +50,18 @@ pub(crate) fn execute(
     start(child.id());
 
     // Drain both pipes on their own threads BEFORE waiting. A pipe holds only
-    // ~64KB; `vybex -d` writes a disassembly far larger than that, so a parent
+    // ~64KB. A driver can write far more, so a parent
     // that waits first deadlocks against a child blocked on write — which is
     // exactly how every compile-mode test turned into a 30s timeout.
-    let out_reader = child
-        .stdout
-        .take()
-        .map(|s| std::thread::spawn(move || drain(s)));
+    let out_reader = child.stdout.take().map(|s| {
+        std::thread::spawn(move || {
+            if mode == Mode::Tap {
+                crate::tap::read(s)
+            } else {
+                (TestResult::Pass, drain(s))
+            }
+        })
+    });
     let err_reader = child
         .stderr
         .take()
@@ -239,16 +116,12 @@ pub(crate) fn execute(
     // when its leader exited, before joining pipe readers.
     let _ = child.kill();
 
-    let mut text = String::new();
-    for reader in [out_reader, err_reader].into_iter().flatten() {
-        if let Ok(chunk) = reader.join() {
-            text.push_str(&chunk);
-        }
-    }
-
-    // `want_exit` is the whole point of the marker: a test that legitimately
-    // ends in `exit(1)` passes on 1 and FAILS on 0, which is stricter than
-    // `run-fail` (any non-zero) and than the default (must be 0).
+    let (tap, mut text) = out_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_else(|| (TestResult::Error, "could not read command output".into()));
+    let stderr = err_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
     if let Some(message) = child.memory_failure() {
         return Outcome {
             result: TestResult::Error,
@@ -256,9 +129,27 @@ pub(crate) fn execute(
             duration_ms: started.elapsed().as_millis(),
         };
     }
+    if mode == Mode::Tap {
+        let result = if status.code().is_none() {
+            TestResult::Error
+        } else if !status.success() && tap != TestResult::Error {
+            TestResult::Fail
+        } else {
+            tap
+        };
+        if !matches!(result, TestResult::Pass | TestResult::Skip) {
+            text.push_str(&format!(" ({status})\n{stderr}"));
+        }
+        return Outcome {
+            result,
+            message: text,
+            duration_ms: started.elapsed().as_millis(),
+        };
+    }
+    text.push_str(&stderr);
     let clean = status.code().unwrap_or(-1) == want_exit;
-    let pass = if matches!(mode, Mode::CompileFail | Mode::RunFail) {
-        !status.success()
+    let pass = if matches!(mode, Mode::RunFail) {
+        status.code().is_some_and(|code| code != 0)
     } else {
         clean
     };
@@ -315,9 +206,9 @@ pub fn failure_line(output: &str) -> String {
         .collect()
 }
 
-/// Cold path: one fresh process per test, `threads` at a time. Used for
-/// `--cold` and for foreign runtimes, which have no warm protocol.
-pub fn run_each_scheduled(
+// In-process executor for testing the scheduler and progress callbacks.
+#[cfg(test)]
+fn run_each_scheduled(
     schedule: std::sync::Arc<crate::schedule::Schedule>,
     threads: usize,
     exec: impl Fn(&Path, Mode) -> Outcome + Sync,
@@ -342,9 +233,7 @@ pub fn run_each_scheduled(
                 let mut results = Vec::new();
                 while let Some(lease) = schedule.lease() {
                     let file = lease.path();
-                    let text = std::fs::read_to_string(file).unwrap_or_default();
-                    let mode = Mode::of(&text);
-                    let outcome = exec(file, mode);
+                    let outcome = exec(file, Mode::Run);
                     let (language, category, name) = crate::model::identify(file);
                     let execution = crate::model::TestExecution {
                         path: file.to_owned(),
