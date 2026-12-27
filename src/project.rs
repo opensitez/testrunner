@@ -14,7 +14,24 @@ pub enum Protocol {
     #[default]
     Command,
     Jsonl,
-    Worker,
+    #[serde(alias = "worker")]
+    Ready,
+    #[serde(alias = "persistent_worker")]
+    Bazel,
+}
+
+impl Protocol {
+    pub fn persistent(&self) -> bool {
+        matches!(self, Self::Ready | Self::Bazel)
+    }
+}
+
+#[derive(Debug, Copy, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BazelFormat {
+    #[serde(alias = "protobuf")]
+    Proto,
+    Json,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
@@ -71,6 +88,14 @@ pub struct Project {
     #[serde(default)]
     pub worker_spares: usize,
     #[serde(default)]
+    pub worker_concurrency: Option<usize>,
+    #[serde(default)]
+    pub bazel_ready: bool,
+    #[serde(default)]
+    pub bazel_format: Option<BazelFormat>,
+    #[serde(default)]
+    pub bazel_args: Option<Vec<String>>,
+    #[serde(default)]
     pub marker: Option<String>,
     #[serde(default)]
     pub directory_suites: bool,
@@ -83,6 +108,36 @@ pub struct Project {
 }
 
 impl Project {
+    pub fn worker_width(&self) -> usize {
+        self.worker_concurrency.unwrap_or(1)
+    }
+
+    pub fn check_worker_width(&self) -> Result<()> {
+        ensure!(
+            (1..=64).contains(&self.worker_width()),
+            "worker_concurrency must be 1..64"
+        );
+        ensure!(
+            self.worker_width() == 1 || self.protocol.persistent(),
+            "worker_concurrency requires a ready or bazel worker"
+        );
+        Ok(())
+    }
+
+    pub fn bazel_format(&self) -> BazelFormat {
+        self.bazel_format.unwrap_or_else(|| {
+            if self
+                .command
+                .iter()
+                .any(|arg| arg == "--worker_protocol=json")
+            {
+                BazelFormat::Json
+            } else {
+                BazelFormat::Proto
+            }
+        })
+    }
+
     pub fn load(args: &[String]) -> Result<Self> {
         let explicit = crate::flag(args, "--config");
         ensure!(
@@ -139,7 +194,22 @@ impl Project {
                 );
             }
         }
-        if config.protocol == Protocol::Worker {
+        ensure!(
+            (!config.bazel_ready && config.bazel_format.is_none() && config.bazel_args.is_none())
+                || config.protocol == Protocol::Bazel,
+            "bazel_ready, bazel_format and bazel_args require the bazel protocol"
+        );
+        if let Some(args) = &config.bazel_args {
+            ensure!(
+                args.iter().any(|s| s.contains("{file}"))
+                    && !args
+                        .iter()
+                        .any(|s| s.contains("{files}") || s.contains("{target}")),
+                "bazel_args requires a {{file}} placeholder and accepts one case per request"
+            );
+        }
+        config.check_worker_width()?;
+        if config.protocol.persistent() {
             ensure!(
                 config.batch_size.is_none(),
                 "worker protocol takes one path at a time, remove batch_size"
@@ -147,7 +217,7 @@ impl Project {
         }
         ensure!(
             config.worker_spares <= 64
-                && (config.worker_spares == 0 || config.protocol == Protocol::Worker),
+                && (config.worker_spares == 0 || config.protocol.persistent()),
             "worker_spares requires a worker driver and must be at most 64"
         );
         ensure!(

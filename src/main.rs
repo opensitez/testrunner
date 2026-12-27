@@ -2,6 +2,7 @@
 //! Drivers run as external processes selected by the project configuration.
 
 mod adapter;
+mod bazel_proto;
 mod bench;
 mod cli;
 mod concurrency;
@@ -58,7 +59,8 @@ Run options:
   --junit FILE        write a JUnit XML report
   --list              print discovered tests without running them
   --runtime CMD       override the driver or run without a config
-  --protocol NAME     choose command or worker for --runtime
+  --worker-concurrency N  requests per persistent process (1..64, default 1)
+  --protocol NAME     choose command, bazel or ready for --runtime
   --ext LIST          filter directory scans by extension, e.g. js,mjs
   --tests DIR         override the test root
   --cold              start a fresh process for each case
@@ -805,18 +807,22 @@ fn cmd_run(action: &str, args: &[String]) -> Result<()> {
     let mut config = project::Project::load(args)?;
     let runtime = flag(args, "--runtime").map(cli::runtime).transpose()?;
     if let Some(command) = runtime {
-        // A complete runtime command is always literal argv. A driver may
-        // opt in to the READY protocol without a project configuration.
-        let worker = flag(args, "--protocol").map_or_else(
-            || command.iter().skip(1).any(|arg| arg == "--worker"),
-            |p| p == "worker",
-        );
-        if worker {
+        let protocol = flag(args, "--protocol").unwrap_or_else(|| cli::infer_protocol(&command));
+        // A runtime override may be a generic Bazel worker without our startup probe.
+        config.bazel_ready = false;
+        config.bazel_format = None;
+        config.bazel_args = None;
+        config.worker_concurrency = None;
+        if protocol == "ready" || protocol == "bazel" {
             anyhow::ensure!(
                 !command.iter().any(|arg| arg == "{file}"),
                 "worker reads paths on stdin"
             );
-            config.protocol = project::Protocol::Worker;
+            config.protocol = if protocol == "bazel" {
+                project::Protocol::Bazel
+            } else {
+                project::Protocol::Ready
+            };
             config.result_adapter = None;
             config.test_params = None;
         } else {
@@ -826,6 +832,10 @@ fn cmd_run(action: &str, args: &[String]) -> Result<()> {
         config.command = command;
         config.batch_size = None;
     }
+    if let Some(width) = flag(args, "--worker-concurrency") {
+        config.worker_concurrency = Some(width.parse()?);
+    }
+    config.check_worker_width()?;
     anyhow::ensure!(
         !config.command.is_empty(),
         "no testrunner.json found. Specify --runtime PROGRAM (e.g. testrunner run tests --runtime python3), use --config FILE or run testrunner init"
@@ -982,7 +992,14 @@ fn run_selected(
             config.protocol,
             if cold { " (cold)" } else { "" }
         );
-        if config.protocol == project::Protocol::Worker {
+        if config.protocol == project::Protocol::Bazel {
+            println!("Bazel format: {:?}", config.bazel_format());
+        }
+        if config.protocol.persistent() {
+            println!(
+                "Concurrent requests per worker: {}",
+                if cold { 1 } else { config.worker_width() }
+            );
             println!(
                 "Spare workers: {}",
                 if cold || threads == 1 || files.len() <= threads {
@@ -1087,6 +1104,7 @@ fn run_selected(
             files.len(),
             &under,
             threads,
+            config.worker_width(),
             |cold, note| {
                 let tasks =
                     std::sync::Arc::new(schedule::Schedule::new(groups.clone(), suites_at_once));
@@ -1097,6 +1115,15 @@ fn run_selected(
         );
     }
     let schedule = std::sync::Arc::new(schedule::Schedule::new(groups, suites_at_once));
+    if config.worker_width() > 1 && !cold {
+        eprintln!(
+            "[testrunner] {} requests per process · up to {} simultaneous cases",
+            config.worker_width(),
+            threads
+                .saturating_mul(config.worker_width())
+                .min(files.len())
+        );
+    }
     eprintln!(
         "[testrunner] {} test(s){} · {threads} {} workers · {timeout}s timeout · under `{under}`",
         files.len(),
@@ -1224,6 +1251,9 @@ fn run_selected(
 
     let mut report = model::TestReport::new(under.clone());
     report.protocol = Some(format!("{:?}", config.protocol).to_ascii_lowercase());
+    if config.protocol.persistent() {
+        report.worker_concurrency = Some(if cold { 1 } else { config.worker_width() });
+    }
     for exec in executions {
         report.add_execution(exec);
     }

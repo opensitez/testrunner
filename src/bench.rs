@@ -71,6 +71,7 @@ pub fn run(
     count: usize,
     runtime: &str,
     jobs: usize,
+    worker_concurrency: usize,
     mut execute: impl FnMut(bool, &(dyn Fn(&TestExecution) + Sync)) -> Result<Vec<TestExecution>>,
 ) -> Result<bool> {
     ensure!(count > 0, "no cases to benchmark");
@@ -155,7 +156,7 @@ pub fn run(
     if json {
         println!(
             "{}",
-            serde_json::json!({"cases":count,"runtime":runtime,"jobs":jobs,
+            serde_json::json!({"cases":count,"runtime":runtime,"jobs":jobs,"worker_concurrency":worker_concurrency,
             "samples":samples,"consistent":consistent,"healthy":healthy,"speedup":speedup})
         );
     } else if let Some(speedup) = speedup {

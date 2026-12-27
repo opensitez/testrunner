@@ -21,9 +21,19 @@ pub fn validate(command: &str, args: &[String]) -> Result<()> {
             "--config" | "--profile" | "--results" => {}
             "--sort" | "--interval" if command == "dashboard" => {}
             "--watch" | "--desc" if command == "dashboard" => continue,
-            "--result-format" | "--ext" | "--tests" | "--protocol" | "--runtime" | "-j"
-            | "--timeout" | "--memory-limit-mb" | "--suites" | "--manifest" | "--rerun"
+            "--result-format"
+            | "--ext"
+            | "--tests"
+            | "--protocol"
+            | "--runtime"
+            | "-j"
+            | "--timeout"
+            | "--memory-limit-mb"
+            | "--suites"
+            | "--manifest"
+            | "--rerun"
             | "--shard"
+            | "--worker-concurrency"
                 if execution => {}
             "--failed" if execution => continue,
             "--write-manifest" if execution => {}
@@ -45,7 +55,12 @@ pub fn validate(command: &str, args: &[String]) -> Result<()> {
             })
             .with_context(|| format!("{key} requires a value"))?;
         match key {
-            "-j" | "--suites" | "--repeat" | "--interval" | "--timeout" => {
+            "-j"
+            | "--worker-concurrency"
+            | "--suites"
+            | "--repeat"
+            | "--interval"
+            | "--timeout" => {
                 ensure!(
                     value.parse::<usize>().is_ok_and(|v| v > 0),
                     "{key} requires a positive integer"
@@ -56,8 +71,8 @@ pub fn validate(command: &str, args: &[String]) -> Result<()> {
                 "choose --result-format tap or exit"
             ),
             "--protocol" => ensure!(
-                matches!(value.as_str(), "worker" | "command"),
-                "choose --protocol worker or command"
+                matches!(value.as_str(), "ready" | "bazel" | "command"),
+                "choose --protocol bazel, ready or command"
             ),
             "--memory-limit-mb" => {
                 value.parse::<u64>().context("invalid --memory-limit-mb")?;
@@ -109,6 +124,20 @@ pub fn shard(value: &str) -> Result<(usize, usize)> {
     Ok((i, n))
 }
 
+pub fn infer_protocol(command: &[String]) -> &'static str {
+    if command
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "--persistent_worker")
+    {
+        "bazel"
+    } else if command.iter().skip(1).any(|arg| arg == "--worker") {
+        "ready"
+    } else {
+        "command"
+    }
+}
+
 pub fn init(args: &[String]) -> Result<()> {
     let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let options = args[..split].chunks(2);
@@ -122,6 +151,9 @@ pub fn init(args: &[String]) -> Result<()> {
         }
     }
     let mut driver = args.get(split + 1..).unwrap_or_default().to_vec();
+    if !args[..split].iter().any(|s| s == "--protocol") {
+        protocol = infer_protocol(&driver);
+    }
     let example = split == args.len();
     if example {
         ensure!(
@@ -140,7 +172,7 @@ pub fn init(args: &[String]) -> Result<()> {
         "expected a driver after --"
     );
     ensure!(
-        matches!(protocol, "command" | "worker" | "jsonl"),
+        matches!(protocol, "command" | "ready" | "bazel" | "jsonl"),
         "unknown protocol {protocol}"
     );
     for token in &driver {

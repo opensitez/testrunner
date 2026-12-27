@@ -91,7 +91,7 @@ impl Inventory {
             files = files.into_iter().skip(index - 1).step_by(total).collect();
             owner.retain(|p, _| files.binary_search(p).is_ok());
         }
-        if config.protocol == crate::project::Protocol::Worker
+        if config.protocol.persistent()
             || flag(args, "--write-manifest").is_some()
             || flag(args, "--manifest").is_some()
             || failed

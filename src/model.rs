@@ -97,6 +97,8 @@ impl GroupStats {
 pub struct TestReport {
     #[serde(default)]
     pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_concurrency: Option<usize>,
     pub timestamp: String,
     /// What the tests ran under — `target/debug/vybex`, `go run`, `python3`.
     /// A report is only comparable to another with the same runtime.
@@ -118,6 +120,7 @@ impl TestReport {
     pub fn new(runtime: String) -> Self {
         Self {
             protocol: None,
+            worker_concurrency: None,
             timestamp: chrono::Local::now().to_rfc3339(),
             runtime,
             total: 0,
