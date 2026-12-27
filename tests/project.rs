@@ -449,7 +449,12 @@ fn explicit_profile_requires_project() {
 #[test]
 fn installation_can_be_identified_without_loading_project_settings() {
     let f = Fixture::new(json!({"invalid": true}));
-    for args in [&["--help"][..], &["run", "--help"], &["summary", "-h"], &["dashboard", "--help"]] {
+    for args in [
+        &["--help"][..],
+        &["run", "--help"],
+        &["summary", "-h"],
+        &["dashboard", "--help"],
+    ] {
         let out = Command::new(env!("CARGO_BIN_EXE_testrunner"))
             .current_dir(&f.0)
             .args(args)
@@ -471,9 +476,9 @@ fn installation_can_be_identified_without_loading_project_settings() {
 }
 
 #[test]
-fn dashboard_shows_categories_until_a_full_vybe_suite_is_saved() {
+fn dashboard_shows_categories_until_a_full_directory_suite_is_saved() {
     let f = Fixture::new(json!({
-        "protocol":"vybe", "command":["vybex"], "tests":"cases", "results":"out"
+        "protocol":"worker", "command":["driver"], "directory_suites":true, "tests":"cases", "results":"out"
     }));
     fs::create_dir_all(f.0.join("cases/go")).unwrap();
     let saved = f.0.join("out/saved");
@@ -637,4 +642,145 @@ fn worker_rejects_batch_arguments_and_multiline_requests_before_dispatch() {
     fs::write(f.0.join("nested/two\nlines"), "").unwrap();
     let invalid = f.run(&[".", "--list"]);
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid worker path"));
+}
+
+fn service_project(service: &str) -> Value {
+    json!({
+        "protocol":"command", "command":["sh","-c","echo ran >> actions"],
+        "results":"out", "env":{"TOKEN":"configured"},
+        "setup":[["sh","-c","echo setup >> actions"]],
+        "services":[{"name":"fixture","command":["sh","-c",service],
+                     "ready":{"stdout":"READY"},"timeout":2}],
+        "teardown":[["sh","-c","echo teardown >> actions"]]
+    })
+}
+
+#[test]
+fn service_once_before_discovery_and_hooks_skipped_for_list() {
+    let mut config = service_project(
+        "test \"$TOKEN\" = configured || exit 9; echo $$ > pid; echo boot >> actions; \
+         echo log >&2; printf RE; sleep .05; echo ready >> actions; printf 'ADY\\r\\n'; exec sleep 30",
+    );
+    config["discovery_command"] =
+        json!(["sh", "-c", "echo discover >> actions; printf 'a\\nb\\n'"]);
+    let f = Fixture::new(config);
+    let list = f.run(&[".", "--list"]);
+    assert!(list.status.success(), "{list:?}");
+    assert_eq!(
+        fs::read_to_string(f.0.join("actions")).unwrap(),
+        "discover\n"
+    );
+    assert!(!f.0.join("out").exists());
+    let run = f.run(&[".", "-j", "2", "--json"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        fs::read_to_string(f.0.join("actions")).unwrap(),
+        "discover\nsetup\nboot\nready\ndiscover\nran\nran\nteardown\n"
+    );
+    let log = fs::read_dir(f.0.join("out"))
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("service-fixture-")
+        })
+        .unwrap();
+    let text = fs::read_to_string(log.path()).unwrap();
+    assert!(text.contains("log") && text.contains("READY"));
+    let pid: i32 = fs::read_to_string(f.0.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+}
+
+#[test]
+fn startup_failure_and_timeout_run_teardown_without_tests() {
+    for (service, error) in [
+        ("exit 17", "exited unexpectedly"),
+        (
+            "echo READY >&2; echo NOTREADY; exec sleep 20",
+            "readiness timed out",
+        ),
+    ] {
+        let mut config = service_project(service);
+        config["services"][0]["timeout"] = json!(1);
+        let f = Fixture::new(config);
+        let run = f.run(&[".", "--json"]);
+        assert!(!run.status.success());
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains(error),
+            "{run:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(f.0.join("actions")).unwrap(),
+            "setup\nteardown\n"
+        );
+    }
+}
+
+#[test]
+fn service_crash_aborts_inflight_work_without_a_score() {
+    let mut config =
+        service_project("echo READY; while ! test -f started; do sleep .02; done; exit 12");
+    config["command"] = json!(["sh", "-c", "touch started; exec sleep 15"]);
+    let f = Fixture::new(config);
+    fs::write(f.0.join("nested/a"), "").unwrap();
+    let start = std::time::Instant::now();
+    let run = f.run(&[".", "--json", "--save"]);
+    assert!(start.elapsed().as_secs() < 6);
+    assert!(!run.status.success());
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("service fixture exited unexpectedly"),
+        "{run:?}"
+    );
+    assert!(
+        !fs::read_dir(f.0.join("out"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("run_"))
+    );
+    assert_eq!(
+        fs::read_to_string(f.0.join("actions")).unwrap(),
+        "setup\nteardown\n"
+    );
+}
+
+#[test]
+fn hook_errors_are_fatal_and_cleanup_continues() {
+    for failing in ["setup", "teardown"] {
+        let mut config = service_project("echo READY; exec sleep 10");
+        config[failing]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!(["sh", "-c", "exit 13"]));
+        let f = Fixture::new(config);
+        fs::write(f.0.join("nested/a"), "").unwrap();
+        let run = f.run(&["."]);
+        assert!(!run.status.success());
+        assert!(String::from_utf8_lossy(&run.stderr).contains(&format!("{failing} failed")));
+        assert!(
+            fs::read_to_string(f.0.join("actions"))
+                .unwrap()
+                .ends_with("teardown\n")
+        );
+    }
+}
+
+#[test]
+fn service_can_finish_before_teardown_after_a_failed_case() {
+    let mut config = service_project(
+        "trap 'echo stopped >> actions; exit 0' TERM; echo READY; while :; do sleep .05; done",
+    );
+    config["command"] = json!(["sh", "-c", "echo failed >> actions; exit 1"]);
+    let f = Fixture::new(config);
+    fs::write(f.0.join("nested/a"), "").unwrap();
+    let run = f.run(&["."]);
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(f.0.join("actions")).unwrap(),
+        "setup\nfailed\nstopped\nteardown\n"
+    );
 }
